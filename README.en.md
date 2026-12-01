@@ -8,7 +8,7 @@ not after the window has filled up.
 This is a faithful port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.1.14, and the host-mechanism differences are
+card algorithm match upstream 1.1.15, and the host-mechanism differences are
 listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
@@ -21,7 +21,7 @@ extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.1.14 (synced with upstream):
+Semantics at 1.1.15 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -81,6 +81,11 @@ Semantics at 1.1.14 (synced with upstream):
   1.1.13 injected-message boundary change (#69) is not ported — Pi
   entries carry no source envelope, and every user message stays a hard
   boundary (PORTING #43).
+- **First-cut gain gate** (1.1.15, #19): opt-in `SPINE_MIN_GAIN_RATIO`
+  (default 0 = off). Before the first cut of a pass, the net saving is
+  compared with the rewrite it causes; below the ratio the whole pass
+  is skipped instead of churning the cache for a small gain. The gate
+  never applies once the total reaches the urgent line.
 - **The card coverage gate**: hard lines are attributed per source — hard
   facts from user messages and from tool results (obligation keywords, plan
   labels, deployment regions) must be retained under their own source id,
@@ -160,6 +165,7 @@ Same names and meanings as upstream:
 | Environment variable | Default | Purpose |
 |---|---|---|
 | `SPINE_MIN_TOKENS` | `20000` | Total-context threshold that triggers a small cut |
+| `SPINE_MIN_GAIN_RATIO` | `0` (off) | First-cut gain gate: the first cut's net saving must be at least this ratio of the rewrite it causes, or the whole pass is skipped; never applied at the urgent line |
 | `SPINE_KEEP_ROUNDS` | `3` | Newest finished tool rounds kept verbatim before the cut |
 | `SPINE_KEEP_ROUND_TOKENS` | `32000` | Combined token budget for the kept rounds (also the cloud drain target) |
 | `SPINE_ENGINE` | resolved from endpoint | Force the mode: `local` or `cloud` |
@@ -182,7 +188,7 @@ below 48K, and spans above 650K are out of the small cuts' scope
 ## Tests
 
 ```sh
-npm test   # node --test, 98 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
+npm test   # node --test, 101 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
 ```
 
 ## License and origin

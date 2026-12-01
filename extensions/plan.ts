@@ -1,5 +1,5 @@
 // Card builder and cut planning ported from dsh-live-compact plan.js
-// (MIT, MerkyorLynn; synced through 1.1.14). Semantics follow the upstream
+// (MIT, MerkyorLynn; synced through 1.1.15). Semantics follow the upstream
 // file function by function; host plumbing is adapted to Pi in
 // select.ts / live-compact.ts. See PORTING.md.
 
@@ -609,6 +609,29 @@ export function fallbackProviderURL(provider: string): string {
 export interface EngineResolution {
   engine: string;
   source: string;
+}
+
+// First-cut gain gate (1.1.15, issue #19): upstream reads the setting
+// from config or the SPINE_MIN_GAIN_RATIO env; Pi has no config surface,
+// so the env is the only source (PORTING.md #46). Negative or
+// non-numeric values are invalid upstream and fall back to 0 (off).
+export function resolveMinGainRatio(env: Record<string, string | undefined>): number {
+  const number = Number(env?.SPINE_MIN_GAIN_RATIO);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+// The gate's saved/rewrite pair, in upstream finishTurn's shape: saved
+// is what the cut removes net of the card; rewrite is everything from
+// the cut point onward that must be re-sent (the card plus the tail).
+export function firstCutGain(
+  spanTokens: number,
+  cardTokens: number,
+  totalTokens: number,
+  prefixTokens: number,
+): { saved: number; rewrite: number } {
+  const saved = Math.max(0, spanTokens - cardTokens);
+  const rewrite = Math.max(0, totalTokens - saved - prefixTokens);
+  return { saved, rewrite };
 }
 
 export function resolveEngine(

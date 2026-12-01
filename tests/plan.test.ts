@@ -16,7 +16,9 @@ import {
   planText,
   pointerOnlyText,
   pointerSpanAllowed,
+  firstCutGain,
   resolveEngine,
+  resolveMinGainRatio,
   selectCutIndexes,
   toolExcerpt,
   type CardSpan,
@@ -231,6 +233,19 @@ test("estimateTokens counts kana and hangul at the CJK rate (1.1.13, issue #68)"
   assert.equal(estimateTokens("こんにちは"), 4);
   assert.equal(estimateTokens("한국어"), 2);
   assert.equal(estimateTokens("日本語テスト"), 4);
+});
+
+test("resolveMinGainRatio parses SPINE_MIN_GAIN_RATIO with upstream tolerance (1.1.15)", () => {
+  assert.equal(resolveMinGainRatio({}), 0);
+  assert.equal(resolveMinGainRatio({ SPINE_MIN_GAIN_RATIO: "0" }), 0);
+  assert.equal(resolveMinGainRatio({ SPINE_MIN_GAIN_RATIO: "0.25" }), 0.25);
+  assert.equal(resolveMinGainRatio({ SPINE_MIN_GAIN_RATIO: "-1" }), 0);
+  assert.equal(resolveMinGainRatio({ SPINE_MIN_GAIN_RATIO: "abc" }), 0);
+});
+
+test("firstCutGain computes the saved/rewrite pair (1.1.15)", () => {
+  assert.deepEqual(firstCutGain(10000, 1000, 30000, 5000), { saved: 9000, rewrite: 16000 });
+  assert.deepEqual(firstCutGain(500, 800, 30000, 5000), { saved: 0, rewrite: 25000 });
 });
 
 test("resolveEngine: env override beats everything (1.0.7)", () => {

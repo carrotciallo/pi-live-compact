@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.14
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.15
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -50,7 +50,9 @@
 // except two rulings: the #69 injected-boundary change is not ported
 // (Pi entries carry no source envelope, so every user entry stays a
 // hard boundary, PORTING.md #43), and the #68 CJK estimator class is
-// applied to plan.ts by user ruling (PORTING.md #44).
+// applied to plan.ts by user ruling (PORTING.md #44). 1.1.15 adds the
+// opt-in first-cut gain gate (SPINE_MIN_GAIN_RATIO, issue #19,
+// PORTING.md #46); everything else in it is host-side (PORTING.md #47).
 //
 // No model is called for the cuts themselves, exactly like the original's
 // spine cuts. When the card gate refuses (prose-heavy span), nothing is cut
@@ -69,8 +71,10 @@ import {
   callFilePath,
   estimateTokens,
   fallbackProviderURL,
+  firstCutGain,
   lookupProviderURL,
   resolveEngine,
+  resolveMinGainRatio,
 } from "./plan.ts";
 import { Type } from "typebox";
 import { createOfficialCompactionTracker, inCooldownWindow, latestOfficialCompaction, resolveCooldownMs } from "./cooldown.ts";
@@ -253,6 +257,7 @@ export default function liveCompact(pi: any) {
     const projectedOver = maxTurnGrowth > 0 && hostTotal + maxTurnGrowth > KEEP_ROUND_TOKENS;
     const drain = cloud && (projectedOver || hostTotal >= URGENT_TOKENS);
 
+    const minGainRatio = resolveMinGainRatio(process.env);
     let simTotal = hostTotal;
     const drafts: any[] = [];
     let cuts = 0;
@@ -262,6 +267,18 @@ export default function liveCompact(pi: any) {
       if (!chunk) break;
       const tailBeyondKept = chunk.after - (chunk.keptTokens || 0);
       if (!drain && tailBeyondKept > MAX_TAIL && simTotal < URGENT_TOKENS) break;
+      // First-cut gain gate (1.1.15, issue #19): first pass only, and
+      // never at the urgent line — a cut whose net saving is too small
+      // next to what it rewrites is skipped for the whole turn.
+      if (pass === 0 && minGainRatio > 0 && simTotal < URGENT_TOKENS) {
+        const { saved, rewrite } = firstCutGain(
+          chunk.tokens,
+          estimateTokens(chunk.card.text),
+          simTotal,
+          work.slice(0, chunk.start).reduce((sum, entry) => sum + entry.tokens, 0),
+        );
+        if (saved === 0 || saved < minGainRatio * rewrite) break;
+      }
       const span = work.slice(chunk.start, chunk.end + 1);
       let cardText = chunk.card.text;
       // Archive the span's largest tool results and name their recall
