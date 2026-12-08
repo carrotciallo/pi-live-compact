@@ -33,7 +33,11 @@ function makeExtension() {
     sessionManager: { getSessionFile: () => join(dir, "session.jsonl") },
     ui: { notify: () => {} },
   };
-  return { turnEnd: handlers.get("turn_end") as Function, ctx };
+  return {
+    turnEnd: handlers.get("turn_end") as Function,
+    sessionStart: handlers.get("session_start") as Function,
+    ctx,
+  };
 }
 
 function projected(compactionId: string | null) {
@@ -99,4 +103,51 @@ test("SPINE_STAND_DOWN=1 makes every pass yield until cleared (1.1.6)", async (t
   const { turnEnd, ctx } = makeExtension();
   const resumed = await turnEnd(projected(null), ctx);
   assert.ok(resumed?.entries?.length > 0);
+});
+
+test("session_start resets compaction tracker so a resumed session never white-skips", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const { turnEnd, sessionStart, ctx } = makeExtension();
+  // Prime tracker on first session with no compaction.
+  assert.ok((await turnEnd(projected(null), ctx))?.entries?.length > 0);
+  // Switch to a resumed session that already carries an old official compaction.
+  await sessionStart({}, ctx);
+  const resumed = await turnEnd(projected("comp-restored"), ctx);
+  assert.ok(resumed?.entries?.length > 0, "restored compaction after session_start must only prime baseline");
+});
+
+test("toolCall arguments contribute to entry token estimation", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const { turnEnd, ctx } = makeExtension();
+  // Round 0 has an assistant write toolCall with a large argument body and
+  // empty text, plus a small toolResult. Without counting toolCall arguments,
+  // round 0 would be < CHUNK_MIN and skipped; with argument tokens counted,
+  // round 0 clears CHUNK_MIN and is cut.
+  const largePayload = Array.from({ length: 220 }, (_, i) => `export const item_${i} = ${i};`).join("\n");
+  const entries: any[] = [
+    { sourceEntry: { id: "sys" }, messages: [{ role: "system", content: [{ type: "text", text: "system prompt" }] }] },
+    { sourceEntry: { id: "u1" }, messages: [{ role: "user", content: [{ type: "text", text: "write file" }] }] },
+    {
+      sourceEntry: { id: "a0" },
+      messages: [{ role: "assistant", content: [{ type: "toolCall", id: "c0", name: "write", arguments: { path: "big.ts", content: largePayload } }] }],
+    },
+    {
+      sourceEntry: { id: "t0" },
+      messages: [{ role: "toolResult", toolCallId: "c0", content: [{ type: "text", text: "wrote big.ts" }] }],
+    },
+  ];
+  for (let round = 1; round <= 3; round += 1) {
+    entries.push({
+      sourceEntry: { id: `a${round}` },
+      messages: [{ role: "assistant", content: [{ type: "toolCall", id: `c${round}`, name: "bash", arguments: { command: "echo ok" } }] }],
+    });
+    entries.push({
+      sourceEntry: { id: `t${round}` },
+      messages: [{ role: "toolResult", toolCallId: `c${round}`, content: [{ type: "text", text: "ok" }] }],
+    });
+  }
+  entries.push({ sourceEntry: { id: "aF" }, messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+  const result = await turnEnd({ context: { contextEntries: entries } }, ctx);
+  assert.ok(result?.entries?.length > 0);
+  assert.equal(result.entries[0].targetId, "a0");
 });

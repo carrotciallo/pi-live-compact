@@ -1,5 +1,5 @@
 // Card builder and cut planning ported from dsh-live-compact plan.js
-// (MIT, MerkyorLynn; synced through 1.1.15). Semantics follow the upstream
+// (MIT, MerkyorLynn; synced through 1.1.16). Semantics follow the upstream
 // file function by function; host plumbing is adapted to Pi in
 // select.ts / live-compact.ts. See PORTING.md.
 
@@ -30,12 +30,13 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4);
 }
 
-const SOURCE_ROLES = new Set(["user", "assistant", "tool"]);
+export type SourceRole = "user" | "assistant" | "tool" | "other";
 
 // Pi calls the tool-result role "toolResult"; upstream calls it "tool".
-export function sourceRole(role: string | undefined | null): string {
-  if (role === "toolResult") return "tool";
-  return SOURCE_ROLES.has(role || "") ? (role as string) : "other";
+export function sourceRole(role: string | undefined | null): SourceRole {
+  if (role === "toolResult" || role === "tool") return "tool";
+  if (role === "user" || role === "assistant") return role;
+  return "other";
 }
 
 export interface CardSpan {
@@ -45,7 +46,6 @@ export interface CardSpan {
   isError?: boolean;
   command?: string;
   name?: string;
-  filePath?: string;
   toolCallId?: string;
   turn?: number | null;
   backgroundStart?: boolean;
@@ -155,43 +155,11 @@ export function unresolvedAssistantDecision(line: string): boolean {
 
 export interface AttributedLine {
   sourceId?: number;
-  role: string;
+  role: SourceRole;
   line: string;
 }
 
-export function attributedLines(text: string, spans: CardSpan[] | null): AttributedLine[] {
-  const sources = spans?.length
-    ? spans.map((span) => ({ id: span.id, role: sourceRole(span.role), text: String(span.text || "") }))
-    : [{ id: undefined, role: "other", text: String(text || "") }];
-  const names = repeatedNames(sources.map((source) => source.text).join("\n"));
-  const items: AttributedLine[] = [];
-  const seen = new Set<string>();
-  for (const source of sources) {
-    for (const raw of source.text.split("\n")) {
-      const line = raw.trim();
-      if (!line || HARNESS.test(line)) continue;
-      const named = [...names].filter((name) => line.includes(name));
-      if (line.length > 400) {
-        for (const name of named) {
-          const key = source.id === undefined ? name : `${source.id}\0${name}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          items.push({ sourceId: source.id, role: source.role, line: name });
-        }
-        continue;
-      }
-      const key = source.id === undefined ? line : `${source.id}\0${line}`;
-      if (seen.has(key)) continue;
-      if (named.length > 0 || OBLIGATION.test(line) || ERROR_LINE.test(line) || IDENT_VERB.test(line) || PATH.test(line) || (source.role === "user" && hasProtectedToolFact(line))) {
-        seen.add(key);
-        items.push({ sourceId: source.id, role: source.role, line });
-      }
-    }
-  }
-  return items;
-}
-
-function sourceForLine(line: string, spans: CardSpan[] | null): { sourceId?: number; role: string } {
+function sourceForLine(line: string, spans: CardSpan[] | null): { sourceId?: number; role: SourceRole } {
   for (const span of spans || []) {
     if (String(span.text || "").split("\n").some((raw) => raw.trim() === line)) {
       return { sourceId: span.id, role: sourceRole(span.role) };
@@ -202,13 +170,13 @@ function sourceForLine(line: string, spans: CardSpan[] | null): { sourceId?: num
 
 // Tool lines in session text may carry a "123: " line-number prefix from
 // the read tool; coverage compares against the unprefixed form.
-export function normalizeSourceLine(role: string, text: string): string {
+export function normalizeSourceLine(role: SourceRole, text: string): string {
   return (role === "tool" ? text.replace(/^[ \t]*\d+:[ \t]*/, "") : text).trim();
 }
 
 interface CoverageLine {
   sourceId?: number;
-  role?: string;
+  role: SourceRole;
   line: string;
 }
 
@@ -216,7 +184,7 @@ interface CoverageLine {
 // own source id, and only user/tool-sourced lines may be kept at all —
 // assistant prose can no longer lend a line its evidence.
 export function checkCoverage(opts: {
-  sources: { id?: number; role: string }[];
+  sources: { id?: number; role: SourceRole }[];
   requiredLines: CoverageLine[];
   keptLines: { sourceId?: number; text: string }[];
 }): { ok: boolean; keptLines: { sourceId?: number; text: string }[]; missing: { sourceId?: number; text: string; reason: string }[] } {
@@ -225,15 +193,15 @@ export function checkCoverage(opts: {
     const role = roles.get(item.sourceId);
     return (role === "user" || role === "tool") && Boolean(normalizeSourceLine(role, item.text));
   });
-  const kept = new Set(cleanKept.map((item) => `${item.sourceId}\0${normalizeSourceLine(roles.get(item.sourceId) as string, item.text)}`));
+  const kept = new Set<string>();
+  for (const item of cleanKept) {
+    const role = roles.get(item.sourceId);
+    if (role) kept.add(`${item.sourceId}\0${normalizeSourceLine(role, item.text)}`);
+  }
   const missing = opts.requiredLines
-    .filter((item) => !kept.has(`${item.sourceId}\0${normalizeSourceLine(item.role as string, item.line)}`))
+    .filter((item) => !kept.has(`${item.sourceId}\0${normalizeSourceLine(item.role, item.line)}`))
     .map((item) => ({ sourceId: item.sourceId, text: item.line, reason: "required-fact-not-retained" }));
   return { ok: missing.length === 0, keptLines: cleanKept, missing };
-}
-
-export function hardItems(text: string, spans: CardSpan[] | null = null): string[] {
-  return attributedLines(text, spans).map((item) => item.line);
 }
 
 // ---- tool results: structural failure signals only (upstream 1.0.5) ----
@@ -252,15 +220,6 @@ function usefulLines(text: string): string[] {
 
 function shorten(line: string): string {
   return line.length > 240 ? `${line.slice(0, 240)} …` : line;
-}
-
-export function errorKeptLines(text: string): string[] {
-  const useful = usefulLines(text);
-  const picked: string[] = [];
-  for (const line of [...useful.slice(0, 1), ...useful.slice(-2)]) {
-    if (!picked.includes(line)) picked.push(line);
-  }
-  return picked;
 }
 
 function failureBody(text: string): string {
@@ -339,11 +298,15 @@ export function exitCodeOf(text: string): number | null {
 }
 
 export function parseToolArguments(raw: unknown): Record<string, unknown> {
-  if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return Object.fromEntries(Object.entries(raw));
+  }
   if (typeof raw !== "string" || raw.length === 0) return {};
   try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? Object.fromEntries(Object.entries(parsed))
+      : {};
   } catch {
     return {};
   }
@@ -351,31 +314,16 @@ export function parseToolArguments(raw: unknown): Record<string, unknown> {
 
 export function callCommand(name: string, raw: unknown): string {
   const args = parseToolArguments(raw);
-  const command = (args.command || args.cmd || "") as string;
+  const command = args.command || args.cmd || "";
   if (command) return String(command).split("\n")[0].trim().slice(0, 80);
   const path = String(args.file_path || args.path || args.filePath || "");
   if (path) return path.slice(0, 80);
   return String(name || "").slice(0, 80);
 }
 
-export function callFilePath(raw: unknown): string {
-  const args = parseToolArguments(raw);
-  return String(args.file_path || args.path || args.filePath || "");
-}
-
-export function callJobId(raw: unknown): string {
-  const args = parseToolArguments(raw);
-  return String(args.job_id || args.jobId || "");
-}
-
 export function backgroundJobId(text: string): string {
   const match = String(text || "").match(/(?:started|moved to) background job ([A-Za-z0-9_.:-]+)/);
   return match ? match[1] : "";
-}
-
-export function readResultLabel(name: string, filePath: string, turn: number | null | undefined): string {
-  if (!filePath || !/^(read|read_file|read_image)$/i.test(String(name || ""))) return "";
-  return `第 ${turn ?? "?"} 轮读到的 ${filePath}`;
 }
 
 // ---- tool evidence lines: call id + exit status, nothing else ----
@@ -501,21 +449,6 @@ export function reservedCutEnd(keepStart: number, first: number): number | null 
   return keepStart - 1;
 }
 
-export function chooseKeptSpan(
-  rounds: ToolRound[],
-  spanTokens: (from: ToolRound, to: ToolRound) => number,
-  budget: number,
-): ToolRound | null {
-  if (!rounds.length) return null;
-  const newest = rounds[rounds.length - 1];
-  let oldest = rounds.length - 1;
-  for (let index = rounds.length - 2; index >= 0; index -= 1) {
-    if (spanTokens(rounds[index], newest) > budget) break;
-    oldest = index;
-  }
-  return { start: rounds[oldest].start, end: newest.end };
-}
-
 // ---- engine resolution: cloud vs local (upstream 1.0.7) ----
 
 export function hostOf(baseURL: string): string {
@@ -606,9 +539,12 @@ export function fallbackProviderURL(provider: string): string {
   return "";
 }
 
+export type Engine = "local" | "cloud";
+export type EngineSource = "env" | "provider" | "unknown" | "address";
+
 export interface EngineResolution {
-  engine: string;
-  source: string;
+  engine: Engine;
+  source: EngineSource;
 }
 
 export function resolveEngine(
@@ -626,8 +562,10 @@ export function resolveEngine(
 
 // ---- cut selection over typed items (upstream 1.1.11 selectCutIndexes) ----
 
+export type CutItemType = "user" | "assistant" | "tool" | "system" | "other";
+
 export interface CutItem {
-  type: string; // user | assistant | tool | system | other
+  type: CutItemType;
   tokens: number;
   checkpoint?: boolean;
   balancedBefore?: boolean;
@@ -719,7 +657,7 @@ function balancedPick(items: CutItem[], start: number, end: number): boolean {
 }
 
 export interface SelectCutOptions {
-  engine?: string;
+  engine?: Engine;
   chunkMin?: number;
   chunkMax?: number;
   pointerMax?: number;
@@ -812,7 +750,7 @@ export function selectCutIndexes(items: CutItem[], opts: SelectCutOptions = {}):
   return extended;
 }
 
-export function pointerSpanAllowed(items: CutItem[], start: number, end: number, engine = "cloud"): boolean {
+export function pointerSpanAllowed(items: CutItem[], start: number, end: number, engine: Engine = "cloud"): boolean {
   if (!Array.isArray(items) || !Number.isInteger(start) || !Number.isInteger(end)) return false;
   if (start < 0 || end < start || end >= items.length) return false;
   const lastUser = items.reduce((found, item, index) => (item?.type === "user" ? index : found), -1);
@@ -1046,17 +984,20 @@ function bodySpans(spans: CardSpan[] | null): CardSpan[] | null {
 }
 
 function knownIds(spans: CardSpan[]): Set<string> {
-  return new Set((spans || []).filter((span) => span.toolCallId && span.known !== false).map((span) => span.toolCallId as string));
+  const ids = new Set<string>();
+  for (const span of spans || []) {
+    if (span.toolCallId && span.known !== false) ids.add(span.toolCallId);
+  }
+  return ids;
 }
 
 export interface Card {
   ok: boolean;
   failureDiagnosticsComplete: boolean;
-  verdict: string;
   scope: string;
   hardLines: string[];
-  hardFacts: { role: string; line: string }[];
-  missingFacts: { role: string; line: string }[];
+  hardFacts: { role: SourceRole; line: string }[];
+  missingFacts: { role: SourceRole | "unknown"; line: string }[];
   hardCount: number;
   omittedHard: number;
   deferred: number;
@@ -1065,7 +1006,6 @@ export interface Card {
   uncovered: string;
   keptChars: number;
   needsBackup: boolean;
-  rawPaths: string[];
   text: string;
 }
 
@@ -1145,12 +1085,15 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
     requiredLines: hard,
     keptLines: kept.map((item) => ({ sourceId: item.sourceId, text: item.line })),
   });
-  const incompleteFailures = tools.incompleteFailures.filter((item) => sourceById.has(item.sourceId as number));
+  const incompleteFailures = tools.incompleteFailures.filter(
+    (item) => item.sourceId !== undefined && sourceById.has(item.sourceId),
+  );
   for (const item of incompleteFailures) {
     coverage.ok = false;
+    const failedSource = item.sourceId !== undefined ? sourceById.get(item.sourceId) : undefined;
     coverage.missing.push({
       sourceId: item.sourceId,
-      text: `failed-tool-diagnostics-not-retained (seq ${sourceById.get(item.sourceId as number)?.seq ?? "?"})`,
+      text: `failed-tool-diagnostics-not-retained (seq ${failedSource?.seq ?? "?"})`,
       reason: "failed-tool-diagnostics-not-retained",
     });
   }
@@ -1166,10 +1109,11 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
       }
     });
   }
-  const cleanKept = coverage.keptLines.map((item) => ({
-    role: (sourceById.get(item.sourceId) as CardSpan).role,
-    line: item.text,
-  }));
+  const cleanKept: { role: SourceRole; line: string }[] = [];
+  for (const item of coverage.keptLines) {
+    const source = item.sourceId !== undefined ? sourceById.get(item.sourceId) : undefined;
+    if (source) cleanKept.push({ role: source.role, line: item.text });
+  }
   used = cleanKept.reduce((total, item) => total + item.line.length, 0);
   const missing = coverage.missing.map((item) => item.text);
   const evidence = admitEvidence(evidenceLines(claims), knownIds(claims));
@@ -1206,7 +1150,6 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
   return {
     ok: coverage.ok,
     failureDiagnosticsComplete: incompleteFailures.length === 0,
-    verdict: coverage.ok ? "ok" : "incomplete",
     scope: TRUNK_SCOPE,
     hardLines: hard.map((item) => item.line),
     hardFacts: hard.map((item) => ({ role: item.role, line: item.line })),
@@ -1215,14 +1158,13 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
     deferred,
     missing,
     missingFacts: coverage.missing.map((item) => ({
-      role: sourceById.get(item.sourceId)?.role || "unknown",
+      role: (item.sourceId !== undefined ? sourceById.get(item.sourceId)?.role : undefined) ?? "unknown",
       line: item.text,
     })),
     omittedOrdinaryToolLines,
     uncovered: split.uncovered,
     keptChars: used,
     needsBackup: tools.needsBackup,
-    rawPaths: [],
     text,
   };
 }

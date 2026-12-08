@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.15
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.16
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -73,36 +73,129 @@
 import {
   backgroundJobId,
   callCommand,
-  callFilePath,
   estimateTokens,
   fallbackProviderURL,
   lookupProviderURL,
   resolveEngine,
+  type EngineResolution,
 } from "./plan.ts";
 import { Type } from "typebox";
-import { createOfficialCompactionTracker, inCooldownWindow, latestOfficialCompaction, resolveCooldownMs } from "./cooldown.ts";
+import {
+  createOfficialCompactionTracker,
+  inCooldownWindow,
+  latestOfficialCompaction,
+  resolveCooldownMs,
+  type ProjectedCompactionEntry,
+} from "./cooldown.ts";
 import { RecallStore, recallHint, recallResult, type RecallItem } from "./recall.ts";
 import { KEEP_ROUND_TOKENS, selectNewestChunk, URGENT_TOKENS, type CallInfo, type SpanEntry } from "./select.ts";
 
 const BIG_GATE = 650000;
 const MAX_TAIL = 2200;
-const MIN_PRESSURE = Number(process.env.SPINE_MIN_TOKENS || 20000);
+const rawMinPressure = Number(process.env.SPINE_MIN_TOKENS);
+const MIN_PRESSURE = Number.isFinite(rawMinPressure) && rawMinPressure > 0 ? rawMinPressure : 20000;
 const COOLDOWN_MS = resolveCooldownMs();
 
-function blockText(block: any): string {
+type PiContentBlock =
+  | { type: "text"; text: string }
+  | { type: "toolCall"; id: string; name?: string; arguments?: unknown }
+  | { type?: string; text?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
+
+interface PiMessage {
+  role?: string;
+  content?: string | PiContentBlock[];
+  toolCallId?: string;
+  isError?: boolean;
+}
+
+interface ProjectedEntry extends ProjectedCompactionEntry {
+  sourceEntry: { id: string; type?: string; timestamp?: string };
+  messages?: PiMessage[];
+}
+
+interface PiModel {
+  id?: string;
+  provider?: string;
+  baseUrl?: string;
+}
+
+interface PiContext {
+  getContextUsage?: () => { tokens?: number } | undefined;
+  model?: PiModel;
+  modelRegistry?: { getAll?: () => PiModel[] };
+  sessionManager?: { getSessionFile?: () => string | undefined };
+  ui?: { notify?: (message: string, level: string) => void };
+}
+
+interface TurnEndEvent {
+  context?: { contextEntries?: ProjectedEntry[] };
+}
+
+interface ContextEditDraft {
+  type: "context_edit";
+  targetId: string;
+  replacement: { content: [{ type: "text"; text: string }] } | null;
+}
+
+interface PiExtensionAPI {
+  on(event: "session_start", handler: (_event: unknown, ctx: PiContext) => Promise<void>): void;
+  on(
+    event: "turn_end",
+    handler: (event: TurnEndEvent, ctx: PiContext) => Promise<{ entries: ContextEditDraft[] } | undefined>,
+  ): void;
+  registerTool(tool: {
+    name: string;
+    label: string;
+    description: string;
+    promptSnippet: string;
+    promptGuidelines: string[];
+    parameters: unknown;
+    execute: (
+      toolCallId: string,
+      params: { ref?: unknown; toFile?: unknown } | undefined,
+      signal: unknown,
+      onUpdate: unknown,
+      ctx: PiContext,
+    ) => Promise<{ content: [{ type: "text"; text: string }]; details: { found: boolean } }>;
+  }): void;
+}
+
+function blockText(block: PiContentBlock | null | undefined): string {
   if (!block || typeof block !== "object") return "";
   if (block.type === "text" && typeof block.text === "string") return block.text;
   return "";
 }
 
-function messageText(message: any): string {
+function messageText(message: PiMessage | null | undefined): string {
   const content = message?.content;
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.map(blockText).filter((part) => part.length > 0).join("\n");
 }
 
-function toSpanEntries(projected: any[]): SpanEntry[] {
+function toolCallArgsTokens(messages: PiMessage[]): number {
+  let tokens = 0;
+  for (const msg of messages) {
+    if (!Array.isArray(msg?.content)) continue;
+    for (const block of msg.content) {
+      if (block?.type !== "toolCall") continue;
+      if (typeof block.name === "string" && block.name.length > 0) tokens += estimateTokens(block.name);
+      const args = block.arguments;
+      if (typeof args === "string") {
+        tokens += estimateTokens(args);
+      } else if (args && typeof args === "object") {
+        try {
+          tokens += estimateTokens(JSON.stringify(args));
+        } catch {
+          // Ignore unserializable arguments.
+        }
+      }
+    }
+  }
+  return tokens;
+}
+
+function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
   const entries: SpanEntry[] = [];
   const callIndex = new Map<string, CallInfo>();
   let turn: number | null = null;
@@ -118,11 +211,11 @@ function toSpanEntries(projected: any[]): SpanEntry[] {
       if (block?.type === "toolCall" && typeof block.id === "string") {
         toolCalls.push(block.id);
         if (!callIndex.has(block.id)) {
+          const name = typeof block.name === "string" ? block.name : "";
           callIndex.set(block.id, {
             id: block.id,
-            name: typeof block.name === "string" ? block.name : "",
-            command: callCommand(typeof block.name === "string" ? block.name : "", block.arguments),
-            filePath: callFilePath(block.arguments),
+            name,
+            command: callCommand(name, block.arguments),
           });
         }
       }
@@ -133,7 +226,7 @@ function toSpanEntries(projected: any[]): SpanEntry[] {
       id: item.sourceEntry.id,
       role,
       text,
-      tokens: estimateTokens(text),
+      tokens: estimateTokens(text) + toolCallArgsTokens(messages),
       toolCalls,
       toolResultFor,
       isError: message?.isError === true,
@@ -151,7 +244,7 @@ function toSpanEntries(projected: any[]): SpanEntry[] {
 // upstream index.js (requestHeader / requestContext / listProviders).
 // Registry rows are grouped per provider, each carrying its models, so
 // a model-level URL wins over the provider-level one (1.1.6, #45).
-function engineFor(ctx: any): { engine: string; source: string } {
+function engineFor(ctx: PiContext): EngineResolution {
   let provider = "";
   let baseURL = "";
   try {
@@ -181,35 +274,28 @@ function engineFor(ctx: any): { engine: string; source: string } {
   return resolveEngine({ provider, baseURL, env: process.env });
 }
 
-// Stand-down (1.1.6): SPINE_STAND_DOWN=1 means another compressor owns
-// compaction for this session — never cut. Upstream also auto-detects
-// active peers in the host's plugin registry; Pi exposes no registry of
-// other extensions, so the env is the only signal (PORTING.md #32).
-// Read per turn, matching upstream's per-call check.
-function standDownActive(): boolean {
-  return process.env.SPINE_STAND_DOWN === "1";
-}
-
-export default function liveCompact(pi: any) {
-  // Turn-growth bookkeeping for the cloud drain trigger. Pi runs one
-  // process per invocation, so this resets between `pi -p` runs; the
-  // urgent-line trigger inside selection does not depend on it.
+export default function liveCompact(pi: PiExtensionAPI) {
+  // Turn-growth bookkeeping for the cloud drain trigger. Reset on
+  // session_start so switching sessions in one Pi process never leaks state.
   let turnBase: number | null = null;
   let maxTurnGrowth = 0;
   // Cooldown tracker: restored official compactions only prime the
   // baseline; each live one yields exactly one pass (PORTING.md #27).
-  const compactionTracker = createOfficialCompactionTracker();
+  let compactionTracker = createOfficialCompactionTracker();
 
   // Archive of cut tool-result originals, served by spine_recall.
   const store = new RecallStore();
-  const bindStore = (ctx: any) => {
+  const bindStore = (ctx: PiContext) => {
     try {
       store.bind(ctx?.sessionManager?.getSessionFile?.());
     } catch {
       // Archive binding must never break a turn.
     }
   };
-  pi.on("session_start", async (_event: any, ctx: any) => {
+  pi.on("session_start", async (_event, ctx) => {
+    turnBase = null;
+    maxTurnGrowth = 0;
+    compactionTracker = createOfficialCompactionTracker();
     bindStore(ctx);
   });
   pi.registerTool({
@@ -227,29 +313,43 @@ export default function liveCompact(pi: any) {
         Type.Boolean({ description: "Write the original to a file and return its path instead of returning it inline" }),
       ),
     }),
-    async execute(_toolCallId: string, params: any, _signal: any, _onUpdate: any, ctx: any) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       bindStore(ctx);
       const result = recallResult(store, String(params?.ref ?? ""), params?.toFile === true);
       return { content: [{ type: "text" as const, text: result.text }], details: { found: result.found } };
     },
   });
 
-  pi.on("turn_end", async (event: any, ctx: any) => {
-    if (standDownActive()) return;
+  pi.on("turn_end", async (event, ctx) => {
+    // Stand-down (1.1.6, PORTING.md #32): read per turn, matching upstream.
+    if (process.env.SPINE_STAND_DOWN === "1") return;
     bindStore(ctx);
     const usage = ctx.getContextUsage?.();
     const projected = event.context?.contextEntries ?? [];
     let work = toSpanEntries(projected);
     const hostTotal = typeof usage?.tokens === "number" ? usage.tokens : work.reduce((sum, e) => sum + e.tokens, 0);
-    if (hostTotal < MIN_PRESSURE || hostTotal >= BIG_GATE) return;
+    const settleTurnBaseline = () => {
+      turnBase = hostTotal;
+      maxTurnGrowth = 0;
+    };
+    if (hostTotal < MIN_PRESSURE || hostTotal >= BIG_GATE) {
+      settleTurnBaseline();
+      return;
+    }
 
     // Cooldown (1.0.9, baseline rule 1.1.2): a fresh official compaction
     // makes this pass yield once, so its summary is not rolled into a
     // spine card right away; one already present at the first pass is
     // restored history and never yields.
     const official = latestOfficialCompaction(projected);
-    if (compactionTracker.observe(official)) return;
-    if (inCooldownWindow(official, COOLDOWN_MS)) return;
+    if (compactionTracker.observe(official)) {
+      settleTurnBaseline();
+      return;
+    }
+    if (inCooldownWindow(official, COOLDOWN_MS)) {
+      settleTurnBaseline();
+      return;
+    }
 
     const { engine } = engineFor(ctx);
     const growth = Math.max(0, hostTotal - (turnBase ?? hostTotal));
@@ -263,7 +363,7 @@ export default function liveCompact(pi: any) {
       : projectedOver || hostTotal >= URGENT_TOKENS;
 
     let simTotal = hostTotal;
-    const drafts: any[] = [];
+    const drafts: ContextEditDraft[] = [];
     let cuts = 0;
     for (let pass = 0; pass < 8; pass += 1) {
       if (drain && simTotal <= KEEP_ROUND_TOKENS) break;
@@ -280,13 +380,15 @@ export default function liveCompact(pi: any) {
         .filter((entry) => entry.role === "toolResult" && entry.text.length > 0)
         .sort((a, b) => b.text.length - a.text.length)
         .slice(0, 3)
-        .map((entry) => ({
-          id: entry.id,
-          label: entry.call
-            ? `${entry.call.name}${entry.call.command ? ` "${entry.call.command}"` : ""}`
-            : "tool",
-          text: entry.text,
-        }));
+        .map((entry) => {
+          const name = entry.call?.name || "tool";
+          const cmd = entry.call?.command || "";
+          return {
+            id: entry.id,
+            label: cmd && cmd !== name ? `${name} "${cmd}"` : name,
+            text: entry.text,
+          };
+        });
       if (recallItems.length > 0) cardText += `\n${recallHint(recallItems)}`;
       const cardTokens = estimateTokens(cardText);
       if (cardTokens >= chunk.tokens) break;
@@ -312,7 +414,7 @@ export default function liveCompact(pi: any) {
         seq: span[0].seq,
       };
       work = [...work.slice(0, chunk.start), cardEntry, ...work.slice(chunk.end + 1)];
-      simTotal -= chunk.tokens - cardTokens;
+      simTotal = Math.max(0, simTotal - (chunk.tokens - cardTokens));
       cuts += 1;
       if (!drain) break;
     }

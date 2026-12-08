@@ -11,6 +11,7 @@
 // cut again a few steps later.
 
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 export interface RecallItem {
@@ -65,7 +66,7 @@ export class RecallStore {
     this.items.set(item.id, item);
     if (this.sidecar) {
       try {
-        appendFileSync(this.sidecar, `${JSON.stringify(item)}\n`);
+        appendFileSync(this.sidecar, `${JSON.stringify(item)}\n`, { mode: 0o600 });
       } catch {
         // Persistence is best-effort; the in-memory copy still serves.
       }
@@ -85,8 +86,8 @@ export class RecallStore {
   }
 
   dump(item: RecallItem): string {
-    const path = join(this.dir ?? process.cwd(), `spine-recall-${item.id}.txt`);
-    writeFileSync(path, item.text);
+    const path = join(this.dir ?? tmpdir(), `spine-recall-${item.id}.txt`);
+    writeFileSync(path, item.text, { mode: 0o600 });
     return path;
   }
 }
@@ -116,9 +117,17 @@ export function recallResult(
   if (!toFile && item.text.length <= RECALL_INLINE_LIMIT) {
     return { found: true, text: `这是 ${item.label} 被切掉的存档原文：\n${item.text}` };
   }
-  const path = store.dump(item);
-  return {
-    found: true,
-    text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${item.text.slice(0, 500)}`,
-  };
+  try {
+    const path = store.dump(item);
+    return {
+      found: true,
+      text: `${item.label} 的存档原文共 ${item.text.length} 字，已写入 ${path}，用 read 工具读取（可带 offset/limit 分段）。开头预览：\n${item.text.slice(0, 500)}`,
+    };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      found: true,
+      text: `${item.label} 的存档原文共 ${item.text.length} 字，写入临时文件失败（${reason}）。开头预览：\n${item.text.slice(0, 500)}`,
+    };
+  }
 }

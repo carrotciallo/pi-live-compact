@@ -76,3 +76,18 @@ test("recallResult for an unknown ref lists what is available", () => {
   assert.equal(result.found, false);
   assert.match(result.text, /bbbb0008/);
 });
+
+test("recallResult writes to tmpdir when unbound and degrades gracefully on write error", () => {
+  const unbound = new RecallStore();
+  unbound.put(item("cccc0009", "x".repeat(30000)));
+  const ok = recallResult(unbound, "cccc0009");
+  assert.equal(ok.found, true);
+  assert.ok(ok.text.includes(tmpdir()), "unbound dump must go to tmpdir, not cwd");
+
+  const broken = new RecallStore();
+  broken.bind("/nonexistent-dir-spine-recall-test/session.jsonl");
+  broken.put(item("dddd0010", "y".repeat(30000)));
+  const err = recallResult(broken, "dddd0010");
+  assert.equal(err.found, true);
+  assert.match(err.text, /写入临时文件失败/);
+});

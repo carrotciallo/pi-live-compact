@@ -14,8 +14,8 @@ listed one by one in [PORTING.md](./PORTING.md).
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
 threshold, then call the model once for a big summarisation. This extension
 does not wait. Once the context exceeds **20,000 tokens**, at the end of every
-turn it cuts the **most recently finished chunk** locally — no model call, no
-new tools, done in milliseconds. Everything before the cut point is left
+turn it cuts the **most recently finished chunk** locally — no model call,
+done in milliseconds (registering only `spine_recall` so cut originals stay reachable). Everything before the cut point is left
 untouched, so the prefix cache keeps hitting. The cut span is replaced by an
 extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
@@ -34,8 +34,8 @@ Semantics at 1.1.16 (synced with upstream):
   total is back under budget, with pointers searched only inside the
   current tail segment and spans never crossing a card or the last user
   message. `SPINE_ENGINE=local|cloud` forces the mode.
-- **The newest 3 finished tool rounds stay verbatim** (within a combined
-  32K-token budget); every cut must end before they start, drains included —
+- **The newest 3 finished tool rounds stay verbatim** (not trimmed by the
+  32K drain target); every cut must end before they start, drains included —
   the reservation is recomputed after each pass. Rounds holding a long read
   are exempt from the reservation (see the long-read bullet below). The
   reservation only counts rounds after the newest card (1.1.5), so rounds
@@ -84,9 +84,9 @@ Semantics at 1.1.16 (synced with upstream):
 - **Reshaped drain trigger** (1.1.16, #80): projected drain stays a
   cloud-route behaviour, but once the total reaches the urgent line
   (48K) every route drains — local routes no longer rely on ordinary
-  single cuts alone. The 1.1.15 first-cut gain gate
-  1.1.14 runtime and drops it upstream, and the port follows by user
-  ruling (PORTING #46).
+  single cuts alone. The 1.1.15 first-cut gain gate was dropped upstream
+  when 1.1.16 rebased onto the 1.1.14 runtime, and the port follows by
+  user ruling (PORTING #46).
 - **The card coverage gate**: hard lines are attributed per source — hard
   facts from user messages and from tool results (obligation keywords, plan
   labels, deployment regions) must be retained under their own source id,
@@ -167,7 +167,7 @@ Same names and meanings as upstream:
 |---|---|---|
 | `SPINE_MIN_TOKENS` | `20000` | Total-context threshold that triggers a small cut |
 | `SPINE_KEEP_ROUNDS` | `3` | Newest finished tool rounds kept verbatim before the cut |
-| `SPINE_KEEP_ROUND_TOKENS` | `32000` | Combined token budget for the kept rounds (also the cloud drain target) |
+| `SPINE_KEEP_ROUND_TOKENS` | `32000` | Drain target stop-line and cloud projected-drain threshold |
 | `SPINE_ENGINE` | resolved from endpoint | Force the mode: `local` or `cloud` |
 | `SPINE_STAND_DOWN` | unset (off) | When set to `1`, stand down completely: no cuts, no cards (for when another compressor owns the session) |
 | `SPINE_COOLDOWN_MS` | `0` (off) | Cooldown window (ms) after an official compaction; the identity rule (one skipped pass per new official card) is always on, this only adds a time-based backstop |
@@ -175,10 +175,9 @@ Same names and meanings as upstream:
 | `SPINE_CHUNK_MIN` | `1000` | Minimum gain (non-user tokens) for one cut |
 | `SPINE_CHUNK_MAX` | `32000` | Maximum tokens per cut |
 
-`SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` are hard-coded constants upstream;
-upstream issue #15 proposes turning them into environment variables with
-unchanged defaults, and the Pi port adopts that suggestion early
-(see PORTING.md #18).
+`SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` were adopted as environment variables
+upstream in 1.0.9; the Pi port keeps the same names and defaults while
+clamping `MIN <= MAX` (see PORTING.md #18).
 
 The remaining constants match upstream's hard-coded values: an
 8,000-character keep budget, 2,200 tokens of tail protection, no urgent cuts
@@ -188,7 +187,7 @@ below 48K, and spans above 650K are out of the small cuts' scope
 ## Tests
 
 ```sh
-npm test   # node --test, 100 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
+npm test   # node --test, 105 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
 ```
 
 ## License and origin

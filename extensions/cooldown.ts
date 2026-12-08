@@ -18,9 +18,6 @@
 // Pi projects a compaction as an entry whose projected items carry
 // sourceEntry.type === "compaction", which is what is scanned here.
 
-/** Default cooldown window: 5 minutes. Named, not a magic number. */
-export const DEFAULT_COOLDOWN_MS = 300000;
-
 /**
  * Parse the cooldown window. 0 (or negative, or unparsable) = the time
  * window is off and only the identity rule applies.
@@ -36,9 +33,16 @@ export interface OfficialCompaction {
   time: number;
 }
 
+export interface ProjectedCompactionEntry {
+  sourceEntry?: {
+    type?: string;
+    id?: string;
+    timestamp?: string;
+  };
+}
+
 /** The newest official compaction in a projected entry list, if any. */
-export function latestOfficialCompaction(projected: any[]): OfficialCompaction | null {
-  if (!Array.isArray(projected)) return null;
+export function latestOfficialCompaction(projected: readonly ProjectedCompactionEntry[]): OfficialCompaction | null {
   for (let index = projected.length - 1; index >= 0; index -= 1) {
     const source = projected[index]?.sourceEntry;
     if (source?.type === "compaction" && typeof source.id === "string") {

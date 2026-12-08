@@ -10,7 +10,7 @@ Live Compact 就是边做边压。活着的时候就压，不等窗口堆满。
 
 Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一次」。
 这个扩展不等：上下文超过 **2 万 token**，就在每个 turn 结束时把**最新结束的一段**
-在本地切掉——不调用模型、不新增工具、毫秒级。切点前面的原文不动，前缀缓存照旧命中；
+在本地切掉——不调用模型、毫秒级（仅额外注册 `spine_recall` 供取回被切原文）。切点前面的原文不动，前缀缓存照旧命中；
 被切段替换成一张抽取式卡片，且只有当卡片能证明「硬行一条没丢」时才下刀；
 散文占比太高的段不切，留给 Pi 自带 compaction，原理同原版的 wait-80 路由。
 
@@ -24,7 +24,7 @@ Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一
   48000 紧急线时才进入 drain，逐个 turn 段往回切，把总量拉回预算以内；
   drain 里指针只在当前尾段内找，扩段不越过已有卡片与最后一条用户消息。
   `SPINE_ENGINE=local|cloud` 可强制指定。
-- **最近 3 个已结束的工具轮原样保留**（合计 32K token 预算内），切点必须
+- **最近 3 个已结束的工具轮原样保留**（不再按 32K 预算裁减轮数），切点必须
   在它们之前；drain 也不例外，每切一刀重新计算保留轮；含长 read 的轮
   不进保留（见下面「长 read 轮」一条）；保留轮只从最新一张卡片之后计
   （1.1.5），卡片左边的旧轮不再占保留名额、与卡片地板叠成双重饥饿；
@@ -54,7 +54,8 @@ Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一
   不移植，每条用户消息仍是硬边界（PORTING #43）；
 - **排空触发改形**（1.1.16，#80）：预测排空仍是云端路线的行为，但
   紧急线（48K）到了之后任何路线都排空——本地路线不再只靠普通单刀；
-  为基线而被上游删除，Pi 按用户裁决一并删除（PORTING #46）；
+  1.1.15 的首刀收益门因 1.1.16 以 1.1.14 运行时为基线而被上游删除，
+  Pi 按用户裁决一并删除（PORTING #46）；
 - **卡片覆盖门**：硬行逐行溯源——用户消息的硬事实与工具结果里的硬事实
   （必须/禁止/口令/`方案 X`/部署区域等）必须按来源编号对上才算保留；
   助手正文里的决策形行（按决策动词判定）若会被切丢，整张卡作废不切；
@@ -112,7 +113,7 @@ pi -e /path/to/pi-live-compact/extensions/live-compact.ts
 |---|---|---|
 | `SPINE_MIN_TOKENS` | `20000` | 触发小切的上下文总量门槛 |
 | `SPINE_KEEP_ROUNDS` | `3` | 切点之前原样保留的最近工具轮数 |
-| `SPINE_KEEP_ROUND_TOKENS` | `32000` | 保留轮合计 token 预算（也是云端模式的 drain 目标线） |
+| `SPINE_KEEP_ROUND_TOKENS` | `32000` | 排空（drain）目标线与云端预测触发线 |
 | `SPINE_ENGINE` | 按端点判定 | 强制模式：`local` 或 `cloud` |
 | `SPINE_STAND_DOWN` | 未设（关） | 设为 `1` 时全面让位：不切、不产卡（已有别的压缩器接管时用） |
 | `SPINE_COOLDOWN_MS` | `0`（关） | 官方 compaction 后的冷却时间窗（毫秒）；身份判据（每张新官方卡跳一刀）恒开，此项只是额外的时间兜底 |
@@ -120,9 +121,8 @@ pi -e /path/to/pi-live-compact/extensions/live-compact.ts
 | `SPINE_CHUNK_MIN` | `1000` | 一刀的最少收益（非用户 token） |
 | `SPINE_CHUNK_MAX` | `32000` | 一刀最多切的 token 数 |
 
-`SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` 在原版里是写死常量；上游 issue #15
-建议把它们做成环境变量（默认值不变），Pi 版提前采纳了这条建议
-（见 PORTING.md #18）。
+`SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` 上游已于 1.0.9 正式采纳为环境变量，
+Pi 版保持同名同默认值，并额外钳制 `MIN ≤ MAX`（见 PORTING.md #18）。
 
 其余常量与原版写死一致：保留预算 8000 字符、尾巴保护 2200 token、
 48K 以下不急切、650K 以上不归小切管（见 PORTING.md #7）。
@@ -130,7 +130,7 @@ pi -e /path/to/pi-live-compact/extensions/live-compact.ts
 ## 测试
 
 ```sh
-npm test   # node --test，卡片构建器、模式判定、选段逻辑、取回存档、冷却与处理器接线共 100 个用例（handler 用例需 node_modules 里能解析到 typebox，在 Pi 机器上链到 Pi 自带的那份即可）
+npm test   # node --test，卡片构建器、模式判定、选段逻辑、取回存档、冷却与处理器接线共 105 个用例（handler 用例需 node_modules 里能解析到 typebox，在 Pi 机器上链到 Pi 自带的那份即可）
 ```
 
 ## 许可与来源

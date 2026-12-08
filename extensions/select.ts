@@ -1,4 +1,4 @@
-// Span selection ported from dsh-live-compact 1.1.1 index.js
+// Span selection ported from dsh-live-compact 1.1.16 index.js
 // (selectNewestChunk + plan.js selectCutIndexes). The DSH version walks a
 // host session surface with a per-node token meter; here the same walk runs
 // over plain entry records the extension builds from Pi's projected session
@@ -46,7 +46,6 @@
 
 import {
   buildCard,
-  chooseKeptSpan,
   cutLongReadRound,
   finishedToolRounds,
   isToolFailure,
@@ -62,31 +61,30 @@ import {
   type Card,
   type CardSpan,
   type CutItem,
+  type CutItemType,
   type CutPick,
+  type Engine,
   type RoundEvent,
 } from "./plan.ts";
 
-// CHUNK_MIN / CHUNK_MAX are hardcoded upstream; issue #15 proposes env
-// knobs with unchanged defaults. The port adopts that suggestion early
-// (PORTING.md): SPINE_CHUNK_MIN / SPINE_CHUNK_MAX, invariant MIN <= MAX.
-const rawChunkMin = Number.parseInt(process.env.SPINE_CHUNK_MIN || "", 10);
-const rawChunkMax = Number.parseInt(process.env.SPINE_CHUNK_MAX || "", 10);
-export const CHUNK_MAX = Number.isFinite(rawChunkMax) && rawChunkMax > 0 ? rawChunkMax : RAIL_TOKENS;
-export const CHUNK_MIN = Math.min(
-  Number.isFinite(rawChunkMin) && rawChunkMin > 0 ? rawChunkMin : 1000,
-  CHUNK_MAX,
-);
-const rawPointer = Number.parseInt(process.env.SPINE_POINTER_TOKENS || "", 10);
-export const POINTER_TOKENS = Number.isFinite(rawPointer) && rawPointer > 0 ? rawPointer : CHUNK_MAX;
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw || "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+// Upstream 1.0.9 adopted env knobs for chunk and pointer thresholds; Pi
+// additionally clamps CHUNK_MIN <= CHUNK_MAX (PORTING.md #18).
+export const CHUNK_MAX = parsePositiveInt(process.env.SPINE_CHUNK_MAX, RAIL_TOKENS);
+export const CHUNK_MIN = Math.min(parsePositiveInt(process.env.SPINE_CHUNK_MIN, 1000), CHUNK_MAX);
+export const POINTER_TOKENS = parsePositiveInt(process.env.SPINE_POINTER_TOKENS, CHUNK_MAX);
 export const URGENT_TOKENS = 48000;
-export const KEEP_ROUNDS = Number(process.env.SPINE_KEEP_ROUNDS || 3);
-export const KEEP_ROUND_TOKENS = Number(process.env.SPINE_KEEP_ROUND_TOKENS || 32000);
+export const KEEP_ROUNDS = parsePositiveInt(process.env.SPINE_KEEP_ROUNDS, 3);
+export const KEEP_ROUND_TOKENS = parsePositiveInt(process.env.SPINE_KEEP_ROUND_TOKENS, 32000);
 
 export interface CallInfo {
   id: string;
   name: string;
   command: string;
-  filePath: string;
 }
 
 export interface SpanEntry {
@@ -132,28 +130,7 @@ export function isCheckpointEntry(entry: SpanEntry): boolean {
   return isCardEntry(entry) || entry.role === "compactionSummary";
 }
 
-function balancedAfter(entries: SpanEntry[], spanStart: number, end: number): boolean {
-  const resultIndex = new Map<string, number>();
-  entries.forEach((entry, i) => {
-    if (entry.toolResultFor) resultIndex.set(entry.toolResultFor, i);
-  });
-  for (let i = spanStart; i <= end; i += 1) {
-    for (const callId of entries[i].toolCalls) {
-      const at = resultIndex.get(callId);
-      if (at === undefined || at > end) return false;
-    }
-  }
-  return true;
-}
-
-function balancedBefore(entries: SpanEntry[], start: number): boolean {
-  const first = entries[start];
-  if (!first.toolResultFor) return true;
-  const callAt = entries.findIndex((entry) => entry.toolCalls.includes(first.toolResultFor as string));
-  return callAt >= start;
-}
-
-function itemType(entry: SpanEntry): string {
+function itemType(entry: SpanEntry): CutItemType {
   if (entry.role === "toolResult") return "tool";
   if (entry.role === "user" || entry.role === "assistant" || entry.role === "system") return entry.role;
   return "other";
@@ -166,7 +143,6 @@ function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>): CardSpan 
     isError: entry.isError,
     command: entry.call?.command || "",
     name: entry.call?.name || "",
-    filePath: entry.call?.filePath || "",
     toolCallId: entry.toolResultFor || undefined,
     turn: entry.turn ?? null,
     backgroundStart: entry.backgroundStart,
@@ -176,15 +152,47 @@ function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>): CardSpan 
 }
 
 export interface SelectOptions {
-  engine?: string;
+  engine?: Engine;
   totalTokens?: number;
   drain?: boolean;
 }
 
 export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}): Chunk | null {
   if (entries.length === 0) return null;
-  const engine = opts.engine ?? "cloud";
+  const engine: Engine = opts.engine ?? "cloud";
   const first = entries[0].role === "system" ? 1 : 0;
+
+  // Precompute tool-call / tool-result pairing maps once in O(N).
+  const callIndex = new Map<string, number>();
+  const resultIndex = new Map<string, number>();
+  for (let i = 0; i < entries.length; i += 1) {
+    for (const callId of entries[i].toolCalls) {
+      if (!callIndex.has(callId)) callIndex.set(callId, i);
+    }
+    const resultFor = entries[i].toolResultFor;
+    if (resultFor) resultIndex.set(resultFor, i);
+  }
+  const balancedBeforeAt: boolean[] = new Array(entries.length);
+  const openCalls = new Set<string>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const resultFor = entries[i].toolResultFor;
+    balancedBeforeAt[i] = openCalls.size === 0 && !resultFor;
+    for (const callId of entries[i].toolCalls) {
+      const at = resultIndex.get(callId);
+      if (at !== undefined && at > i) openCalls.add(callId);
+    }
+    if (resultFor) openCalls.delete(resultFor);
+  }
+  const isBalancedAfter = (spanStart: number, endIndex: number): boolean => {
+    for (let i = spanStart; i <= endIndex; i += 1) {
+      for (const callId of entries[i].toolCalls) {
+        const at = resultIndex.get(callId);
+        if (at === undefined || at > endIndex) return false;
+      }
+    }
+    return true;
+  };
+
   let end = entries.length - 1;
   // 1.1.0: the newest checkpoint is the floor. No walk below may cross
   // it — a cut ending at or left of it would rewrite the cached prefix.
@@ -200,12 +208,14 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     end -= 1;
   }
   if (floorCard >= 0 && end <= floorCard) return null;
-  while (end >= first && !balancedAfter(entries, first, end)) end -= 1;
+  while (end >= first && !isBalancedAfter(first, end)) end -= 1;
 
   // Reserve the newest finished tool rounds: the cut ends before them.
-  // 1.1.1: a tool result from a `read` call at >= CHUNK_MIN marks its
-  // round as a long-read round; keptToolRounds drops those from the
-  // reservation and the round is tried as its own cut below.
+  // 1.0.9+: all KEEP_ROUNDS newest non-long-read rounds stay verbatim
+  // regardless of their combined token total (KEEP_ROUND_TOKENS is only
+  // the drain rail). 1.1.1: a tool result from a `read` call at >= CHUNK_MIN
+  // marks its round as a long-read round; keptToolRounds drops those from
+  // the reservation and the round is tried as its own cut below.
   const visible: (RoundEvent & { index: number })[] = [];
   for (let index = first; index <= end; index += 1) {
     visible.push({
@@ -222,11 +232,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   const floorVisible = visible.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
   const rounds = keptToolRounds(visible, KEEP_ROUNDS, floorVisible);
   const newestLong = [...finishedToolRounds(visible)].reverse().find((round) => roundHasLongRead(visible, round));
-  const span = chooseKeptSpan(rounds, (from, to) => {
-    let tokens = 0;
-    for (let index = visible[from.start].index; index <= visible[to.end].index; index += 1) tokens += entries[index].tokens;
-    return tokens;
-  }, KEEP_ROUND_TOKENS);
+  const span = rounds.length ? { start: rounds[0].start, end: rounds[rounds.length - 1].end } : null;
   const cutEnd = span ? reservedCutEnd(visible[span.start].index, first) : null;
   if (span && cutEnd === null) return null;
   if (cutEnd !== null && span) {
@@ -234,7 +240,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     while (end >= first && entries[end].role === "user" && !(floorCard >= 0 && end - 1 <= floorCard)) end -= 1;
     if (floorCard >= 0 && end <= floorCard) return null;
     if (isCheckpointEntry(entries[end])) return null;
-    while (end >= first && !balancedAfter(entries, first, end)) {
+    while (end >= first && !isBalancedAfter(first, end)) {
       if (floorCard >= 0 && end - 1 <= floorCard) return null;
       end -= 1;
     }
@@ -261,8 +267,8 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     // does not change this mapping — see PORTING.md #43.
     untrustedNotice: entry.role === "user",
     checkpoint: isCheckpointEntry(entry),
-    balancedBefore: balancedBefore(entries, index),
-    balancedAfter: balancedAfter(entries, first, index),
+    balancedBefore: balancedBeforeAt[index],
+    balancedAfter: isBalancedAfter(first, index),
   }));
   const cutOptions = {
     engine,
@@ -303,8 +309,8 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     for (const round of rounds) {
       const roundStart = visible[round.start]?.index;
       const roundEnd = visible[round.end]?.index;
-      if (!Number.isInteger(roundStart) || !Number.isInteger(roundEnd) || (roundStart as number) <= cutEndIndex) continue;
-      for (let index = roundStart as number; index <= (roundEnd as number); index += 1) total += entries[index].tokens;
+      if (roundStart === undefined || roundEnd === undefined || roundStart <= cutEndIndex) continue;
+      for (let index = roundStart; index <= roundEnd; index += 1) total += entries[index].tokens;
     }
     return total;
   };
@@ -348,33 +354,23 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   const evaluate = (picked: CutPick, usedLongCut: boolean): Chunk | null => {
     if (picked.pointerOnly) {
       const resultAt = picked.end;
-      // 1.1.5 (#33): an identified failed result never goes pointer-only;
-      // its diagnostics must go through the card gate instead.
-      if (isToolFailure(entries[resultAt].text, entries[resultAt].isError)) return null;
       const callId = entries[resultAt].toolResultFor;
       if (!callId) return null;
-      const pairStart = entries.findIndex((entry) => entry.toolCalls.includes(callId));
-      if (pairStart < 0 || pairStart > resultAt) return null;
+      const pairStart = callIndex.get(callId);
+      if (pairStart === undefined || pairStart > resultAt) return null;
       if (usedLongCut && longSpan && pairStart < longSpan.start) return null;
       if (!pointerSpanAllowed(items, pairStart, resultAt, engine)) return null;
-      if (items[pairStart].balancedBefore === false) return null;
-      // Port-side guard (PORTING.md): replacing the call entry also drops any
-      // sibling call in it; a sibling whose result lands outside the span
-      // would be orphaned, so refuse the cut in that case.
-      const resultIndex = new Map<string, number>();
-      entries.forEach((entry, i) => {
-        if (entry.toolResultFor) resultIndex.set(entry.toolResultFor, i);
-      });
-      for (const sibling of entries[pairStart].toolCalls) {
-        if (sibling === callId) continue;
-        const at = resultIndex.get(sibling);
-        if (at === undefined || at > resultAt) return null;
+      if (!balancedBeforeAt[pairStart]) return null;
+      if (!isBalancedAfter(pairStart, resultAt)) return null;
+      // 1.1.5 (#33): any identified failed tool result inside the pointer
+      // span vetoes pointer-only; its diagnostics must go through buildCard.
+      for (let i = pairStart; i <= resultAt; i += 1) {
+        if (entries[i].role === "toolResult" && isToolFailure(entries[i].text, entries[i].isError)) return null;
       }
       const text = `${MARK}\n${pointerOnlyText(spanObjs(pairStart, resultAt))}`;
       const card: Card = {
         ok: true,
         failureDiagnosticsComplete: true,
-        verdict: "ok",
         scope: TRUNK_SCOPE,
         hardLines: [],
         hardFacts: [],
@@ -387,7 +383,6 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
         uncovered: "",
         keptChars: text.length,
         needsBackup: false,
-        rawPaths: [],
         text,
       };
       return {
@@ -423,7 +418,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       start = previous;
       expandedTokens = nextTokens;
     }
-    while (start <= finalEnd && !balancedBefore(entries, start)) {
+    while (start <= finalEnd && !balancedBeforeAt[start]) {
       expandedTokens -= entries[start].tokens;
       start += 1;
     }
@@ -431,7 +426,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     if (isCheckpointEntry(entries[start])) return null;
     const card = buildCard(spanText(start, finalEnd), liveText(start, finalEnd), spanObjs(start, finalEnd));
     if (!card.ok) return null;
-    if (!balancedAfter(entries, start, finalEnd)) return null;
+    if (!isBalancedAfter(start, finalEnd)) return null;
     return {
       start,
       end: finalEnd,
