@@ -1,6 +1,6 @@
 # PORTING.md — 与 DSH 原版的逐项差异
 
-原版：dsh-live-compact 1.1.16（MerkyorLynn，MIT）。本表只记「被迫不同」处；
+原版：dsh-live-compact 1.1.17（MerkyorLynn，MIT）。本表只记「被迫不同」处；
 没列的即与原版一致（阈值、卡片算法、安全门、保留轮规则、双模式选段、文案结构）。
 
 | # | 方面 | DSH 原版 | Pi 版 | 为什么 |
@@ -62,3 +62,4 @@
 | 48 | 排空触发改形（1.1.16，#80） | `finishTurn`：`drain = engine === "local" ? (last >= URGENT_TOKENS && last > keepRoundTokens) : (projected || last >= URGENT_TOKENS)`——预测排空仍限云端，紧急线排空扩到全部路线（1.1.15 为 `cloud && (projected \|\| urgent)`，本地永不排空）；趟循环的 `drain && total <= keepRoundTokens` 停排线不变。同版 `resolveEngine` 从 settings 读取链回退为 env-only | 同语义映射：handler 的 drain 判定逐字同式（`KEEP_ROUND_TOKENS` 为 Pi 固定常数，对应 `keepRoundTokens` 默认 32000；紧急线 48000 恒在其上，`> keepRoundTokens` 一项按上游原文保留）。`resolveEngine` Pi 本就 env-only（#47①未采 settings 链），与 1.1.16 回退后一致，零改动 | 处理器级单测两条（tests/handler-drain.test.ts，SPINE_CHUNK_MAX 在加载期定格故独立成文件）：本地路线总量 60000 时走排空分支落刀、30000 时仍只切一刀 |
 | 49 | 1.1.16 其余变更 | ①历史已闭合轮排空：`selectNewestChunk` 在 local＋drain＋紧急压力下，凭宿主 `historicalEvents`／`canRestoreHistorical`（raw 备份可恢复性）从最旧起排空已闭合、可恢复的历史工具轮，保护当前任务与最近 3 轮；`evaluateCandidate` 为此新增 `boundaryItems` 参数；②官方压力摘要反复失败加 30 秒退避（`PRESSURE_SUMMARY_RETRY_MS`）；③`selectNewestChunk` 删除 onReject 拒绝码回调（1.1.15 埋点随之移除），pointer-only 卡的 `rawPaths` 改为回填各 piece 的 raw 路径；④shadow/raw 并发备份与恢复加固（inode 绑定标记、O_NOFOLLOW 等）、#77 Desktop profile 激活与 Cordis 4.2 兼容、benchmark 文档 | 不移植 | ①Pi 无宿主历史事件流与 raw 可恢复面，sidecar 只存每刀最大的 3 段工具文本（#19），无忠实映射；`boundaryItems` 是其内部管道，普通路径下恒等于 items、无行为差异，一并从略。②官方摘要归 Pi 自身（#7）。③Pi 从未采 onReject（#47②）；`rawPaths` 在 Pi 恒空——原文靠 sidecar 取回（#19），无 raw 文件路径可填。④全是 DSH 宿主／shadow／Desktop 面，同 #13／#45 |
 | 50 | `pointerOnly` 候选的 `tokens` 竞争值 | `plan.js` 的 `cutLongReadRound` / `selectCutIndexes` 返回 `pointerOnly: true` 时未附带 `tokens` 字段，导致 1.1.9+ 的长读/普通候选按 `candidate.tokens \|\| 0` 竞争时，指针候选被按 `0` token 计 | `plan.ts` 返回 `pointerOnly: true` 时附带该条目的实际 `tokens`，按真实体积参与 1.1.9+ 候选竞争 | 用户 2026-12-08 拍板保留更合理的行为：超大指针候选（≥32K）不应因缺少 `tokens` 字段在体积竞争中按 `0` 输给小段 |
+| 51 | 1.1.17 全部变更（#83／#77） | `adapter.js` 的 `desktopRuntimeManifest()` 改为按文件存在性探测宿主依赖锚点：官方 `app.asar/dsh/package.json` 优先（行为与 1.1.16 一致）；不存在时，若 `app.asar/package.json` 与 `app.asar/node_modules/@deepseek-ai/dsh-compaction-basic/package.json` 同时在，回退到 `app.asar/package.json`（兼容 DSH NEXT 等把 `@deepseek-ai/dsh-*` 装在 app.asar/node_modules 的扁平 Electron 布局）；两者皆无则返回 undefined 干净回退，不再抛误导性 ENOENT。上游 CHANGELOG 明示：除此探测外，压缩引擎与备份恢复运行时与 1.1.16 逐字节一致（实测 index.js／plan.js／cooldown.js／thunder.js／settings.js 五文件零 diff） | 不移植：Pi 无 Desktop／app.asar 宿主面，锚点探测无对应物；引擎零变化，移植版代码零改动，本版仅升版本号与基线标注 | 巡检轮（2026-12-09）因执行风险检查停在安全门，用户同日批准收尾 |
