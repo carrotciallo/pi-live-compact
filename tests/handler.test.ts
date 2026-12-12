@@ -151,3 +151,28 @@ test("toolCall arguments contribute to entry token estimation", async (t) => {
   assert.ok(result?.entries?.length > 0);
   assert.equal(result.entries[0].targetId, "a0");
 });
+
+test("SPINE_CARD_USAGE=1 adds the post-cut snapshot line to the card (1.1.18 #89)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  process.env.SPINE_CARD_USAGE = "1";
+  try {
+    const { turnEnd, ctx } = makeExtension();
+    (ctx as any).getContextUsage = () => ({ tokens: 30000, contextWindow: 200000 });
+    const result = await turnEnd(projected(null), ctx);
+    assert.ok(result?.entries?.length > 0);
+    const cardEntry = result.entries.find((e: any) => e.replacement);
+    assert.ok(cardEntry);
+    assert.match(
+      cardEntry.replacement.content[0].text,
+      /上下文快照（本刀切后估算，非实时）：约 [\d,]+ \/ 200,000 tokens（[\d.]+%）。/,
+    );
+  } finally {
+    delete process.env.SPINE_CARD_USAGE;
+  }
+  const { turnEnd, ctx } = makeExtension();
+  (ctx as any).getContextUsage = () => ({ tokens: 30000, contextWindow: 200000 });
+  const plain = await turnEnd(projected(null), ctx);
+  const plainCard = plain.entries.find((e: any) => e.replacement);
+  assert.ok(plainCard);
+  assert.ok(!plainCard.replacement.content[0].text.includes("上下文快照"));
+});

@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.16
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.19
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -58,6 +58,15 @@
 // change is the reshaped drain trigger — local routes now drain at the
 // urgent line too (PORTING.md #48). Its historical closed-round drain
 // and the rest of #80/#77 are host-side (PORTING.md #49).
+// 1.1.18 fixes the chunkMax cut landing mid tool-pair (#91: balanced
+// span selection in plan.ts, pointer spans closing forward over their
+// pair) and adds the opt-in card usage snapshot line
+// (SPINE_CARD_USAGE=1, PORTING.md #52/#53). 1.1.19 reshapes selection:
+// card-guided right-trimming recovers a suffix when the full span's
+// card is vetoed, ordinary drain plans multiple windows per pass and
+// returns the oldest (packed forward), the long-read preemption compares
+// net savings, and bare 选择 stops matching UI nouns like 选择器
+// (PORTING.md #54).
 //
 // No model is called for the cuts themselves, exactly like the original's
 // spine cuts. When the card gate refuses (prose-heavy span), nothing is cut
@@ -75,6 +84,7 @@ import {
   callCommand,
   estimateTokens,
   fallbackProviderURL,
+  insertCardUsageLine,
   lookupProviderURL,
   resolveEngine,
   type EngineResolution,
@@ -120,7 +130,7 @@ interface PiModel {
 }
 
 interface PiContext {
-  getContextUsage?: () => { tokens?: number } | undefined;
+  getContextUsage?: () => { tokens?: number; contextWindow?: number } | undefined;
   model?: PiModel;
   modelRegistry?: { getAll?: () => PiModel[] };
   sessionManager?: { getSessionFile?: () => string | undefined };
@@ -390,8 +400,33 @@ export default function liveCompact(pi: PiExtensionAPI) {
           };
         });
       if (recallItems.length > 0) cardText += `\n${recallHint(recallItems)}`;
-      const cardTokens = estimateTokens(cardText);
+      let cardTokens = estimateTokens(cardText);
       if (cardTokens >= chunk.tokens) break;
+      // 1.1.18 (#89, PORTING.md #53): with SPINE_CARD_USAGE=1 the card
+      // gains a static post-cut usage snapshot line at commit time,
+      // estimated from this pass's simulated total. The line is dropped
+      // again if it would bust the card-size budget or the drain
+      // minimum-saved guard; pointer cards never get it.
+      if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true) {
+        let contextWindow: number | undefined;
+        try {
+          const live = ctx.getContextUsage?.();
+          contextWindow = typeof live?.contextWindow === "number" ? live.contextWindow : undefined;
+        } catch {
+          // Usage lookup must never break a turn; the line is skipped.
+        }
+        const usedTokens = Math.max(0, simTotal - chunk.tokens + cardTokens);
+        const withUsage = insertCardUsageLine(cardText, { usedTokens, contextWindow });
+        if (withUsage !== cardText) {
+          const usageTokens = estimateTokens(withUsage);
+          const bustsBudget = usageTokens >= chunk.tokens ||
+            (drain && chunk.prefix > 0 && chunk.tokens - usageTokens < Math.ceil(chunk.tokens * 0.01));
+          if (!bustsBudget) {
+            cardText = withUsage;
+            cardTokens = usageTokens;
+          }
+        }
+      }
       for (const item of recallItems) store.put(item);
       for (let i = 0; i < span.length; i += 1) {
         drafts.push(

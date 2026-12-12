@@ -8,7 +8,7 @@ not after the window has filled up.
 This is a faithful port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.1.17, and the host-mechanism differences are
+card algorithm match upstream 1.1.19, and the host-mechanism differences are
 listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
@@ -21,7 +21,7 @@ extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.1.17 (synced with upstream):
+Semantics at 1.1.19 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -87,6 +87,32 @@ Semantics at 1.1.17 (synced with upstream):
   single cuts alone. The 1.1.15 first-cut gain gate was dropped upstream
   when 1.1.16 rebased onto the 1.1.14 runtime, and the port follows by
   user ruling (PORTING #46).
+- **Balanced span selection** (1.1.18, #91): selection first retreats
+  the right end to a tool-pairing boundary and advances the left end
+  past any unbalanced head; when trimming that head drops the candidate
+  under the minimum because one indivisible tool group alone exceeds
+  the 32K rail (without any single node being pointer-sized), the
+  search steps left past the group and tries an older balanced span
+  instead of abandoning the cut. Pointer spans likewise close forward
+  over the rest of their tool pair instead of being refused when a
+  parallel sibling's result lands outside the picked span.
+- **Multi-window drain and card-guided right-trimming** (1.1.19): one
+  selection pass now plans up to 8 windows internally, accumulating
+  net savings to judge whether the keep line is reachable, and cuts
+  only the oldest window (packed forward over its neighbours); later
+  passes re-plan from the new state — this replaces the 1.1.12
+  candidate-list mechanism. When the full span's card is vetoed (e.g.
+  an unresolved decision line inside it), balanced start boundaries
+  are binary-searched for the widest cardable start and the longest
+  clean suffix is cut, leaving the older blocker verbatim. The
+  long-read candidate preempts on net savings, and a candidate whose
+  card does not shrink its span (or saves under 1% in a drain) is no
+  longer selected.
+- **Card usage snapshot** (1.1.18, #89, opt-in): with
+  `SPINE_CARD_USAGE=1`, each non-pointer card gains one static
+  post-cut estimate line after `Matched lines:` (a "context snapshot"
+  line with used / window tokens and a percentage); off by default,
+  and the line drops itself if it would bust the card budget.
 - **The card coverage gate**: hard lines are attributed per source — hard
   facts from user messages and from tool results (obligation keywords, plan
   labels, deployment regions) must be retained under their own source id,
@@ -170,6 +196,7 @@ Same names and meanings as upstream:
 | `SPINE_KEEP_ROUND_TOKENS` | `32000` | Drain target stop-line and cloud projected-drain threshold |
 | `SPINE_ENGINE` | resolved from endpoint | Force the mode: `local` or `cloud` |
 | `SPINE_STAND_DOWN` | unset (off) | When set to `1`, stand down completely: no cuts, no cards (for when another compressor owns the session) |
+| `SPINE_CARD_USAGE` | unset (off) | When set to `1`, cards gain one static post-cut usage snapshot line |
 | `SPINE_COOLDOWN_MS` | `0` (off) | Cooldown window (ms) after an official compaction; the identity rule (one skipped pass per new official card) is always on, this only adds a time-based backstop |
 | `SPINE_POINTER_TOKENS` | `32000` | A single tool result above this is pointerised, not excerpted |
 | `SPINE_CHUNK_MIN` | `1000` | Minimum gain (non-user tokens) for one cut |
@@ -187,7 +214,7 @@ below 48K, and spans above 650K are out of the small cuts' scope
 ## Tests
 
 ```sh
-npm test   # node --test, 105 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
+npm test   # node --test, 113 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
 ```
 
 ## License and origin

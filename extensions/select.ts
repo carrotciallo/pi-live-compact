@@ -43,10 +43,21 @@
 // of the first candidate (pointer pairing/permission, span bound,
 // expansion exhaustion, failed-result pointer veto, card veto, final
 // pairing check) falls through to the other candidate (#60).
+// 1.1.18: pointer spans close forward over the rest of their tool pair
+// (#91), and evaluation gains a size gate — a card that does not shrink
+// its span is stashed as a non-shrinking fallback instead of silently
+// dropped. 1.1.19 replaces the candidate list: card-guided
+// right-trimming recovers the longest clean suffix when the full
+// span's card is vetoed; ordinary selection plans up to 8 windows per
+// pass (resolveOrdinaryWindow) and returns the oldest, packed forward;
+// the long-read chunk preempts only on greater net savings
+// (PORTING.md #54). Upstream's forceLongRead context flag and its
+// decision-log diagnostics have no Pi counterpart and stay unported.
 
 import {
   buildCard,
   cutLongReadRound,
+  estimateTokens,
   finishedToolRounds,
   isToolFailure,
   keptToolRounds,
@@ -108,6 +119,9 @@ export interface Chunk {
   after: number;
   keptTokens: number;
   card: Card;
+  // Tokens retained before the span; the commit-side guards (upstream's
+  // drain minimum-saved rule, the card-usage budget check) key on it.
+  prefix: number;
   pointerOnly?: boolean;
 }
 
@@ -315,14 +329,6 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     return total;
   };
 
-  // 1.1.12 (#60): both candidates are computed once and evaluated in
-  // place, winner first (the 1.1.9 competition). Every rejection exit
-  // of a candidate falls through to the other candidate instead of
-  // abandoning the pass. This subsumes the 1.1.7 retry (a failed
-  // long-read cut rescanned with long reads disabled) and the 1.1.11
-  // retry (a card-rejected ordinary pick forcing the long-read
-  // candidate): the other candidate is the same pick either way, now
-  // reached from every exit without rescanning.
   let longPicked: CutPick | null = null;
   if (longSpan) {
     const candidate = cutLongReadRound(items, longSpan.start, longSpan.end, cutOptions);
@@ -334,40 +340,100 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   if (maxEnd >= first && !isCheckpointEntry(entries[maxEnd])) {
     ordinaryPicked = selectCutIndexes(items, cutOptions);
   }
-  const candidates: { pick: CutPick; usedLongCut: boolean }[] = [];
-  const addCandidate = (pick: CutPick | null, usedLongCut: boolean) => {
-    if (pick && !candidates.some((item) => item.pick === pick)) candidates.push({ pick, usedLongCut });
+
+  // 1.1.19: candidate evaluation gained a size gate and a recovery
+  // path. The framed-card estimate reuses the port's estimator over the
+  // card text (upstream measures the whole checkpoint message through
+  // its host token meter — PORTING.md #54). A card that does not shrink
+  // its span (or, in a drain with a retained prefix, saves under 1%) is
+  // rejected as not-smaller, but the evaluated chunk is stashed on the
+  // meta object: if nothing else in the pass produces a cut, the
+  // stashed chunk is returned and the caller's own card-size gate stops
+  // there, mirroring upstream's commit-time refusal.
+  const CARD_DRAIN_ALLOWANCE = 2400;
+  const prefixOf = (at: number): number => {
+    let prefix = 0;
+    for (let i = 0; i < at; i += 1) prefix += entries[i].tokens;
+    return prefix;
   };
-  if (longPicked && ordinaryPicked) {
-    if ((ordinaryPicked.tokens || 0) >= (longPicked.tokens || 0)) {
-      addCandidate(ordinaryPicked, false);
-      addCandidate(longPicked, true);
-    } else {
-      addCandidate(longPicked, true);
-      addCandidate(ordinaryPicked, false);
+  const estimateFramed = (cardText: string): number => estimateTokens(cardText);
+  const cardSavesEnough = (cardText: string, spanTok: number, prefixTok: number, requireSizeCheck = false): boolean => {
+    void requireSizeCheck;
+    const framed = estimateFramed(cardText);
+    if (!Number.isFinite(framed)) return true;
+    if (framed >= spanTok) return false;
+    if (cutOptions.drain === true && prefixTok > 0) {
+      const minSaved = Math.ceil(spanTok * 0.01);
+      if (spanTok - framed < minSaved) return false;
     }
-  } else {
-    addCandidate(ordinaryPicked, false);
-    addCandidate(longPicked, true);
+    return true;
+  };
+  const netSavedOf = (spanTok: number, cardText: string): number => {
+    const framed = estimateFramed(cardText);
+    return Number.isFinite(framed)
+      ? Math.max(0, spanTok - framed)
+      : Math.max(0, spanTok - CARD_DRAIN_ALLOWANCE);
+  };
+  const nonUserGainBetween = (spanStart: number, spanEnd: number): number => {
+    let gain = 0;
+    for (let index = spanStart; index <= spanEnd; index += 1) {
+      const item = items[index];
+      if (item && item.type !== "user" && item.type !== "system") gain += item.tokens || 0;
+    }
+    return gain;
+  };
+  const buildEvaluatedChunk = (spanStart: number, spanEnd: number, card: Card, isPointerOnly: boolean): Chunk => ({
+    start: spanStart,
+    end: spanEnd,
+    tokens: sumTokens(spanStart, spanEnd),
+    after: afterOf(spanEnd),
+    keptTokens: keptTokensAfter(spanEnd),
+    card,
+    prefix: prefixOf(spanStart),
+    pointerOnly: isPointerOnly ? true : undefined,
+  });
+
+  interface EvalMeta {
+    nextSearchEnd?: number;
+    trimmed?: boolean;
+    nonShrinkingChunk?: Chunk | null;
+  }
+  interface EvalOptions {
+    requireSizeCheck?: boolean;
+    meta?: EvalMeta | null;
   }
 
-  const evaluate = (picked: CutPick, usedLongCut: boolean): Chunk | null => {
+  const evaluate = (picked: CutPick, usedLongCut: boolean, evalOpts: EvalOptions = {}): Chunk | null => {
+    const { requireSizeCheck = false, meta = null } = evalOpts;
+    if (meta) meta.nextSearchEnd = picked.start - 1;
     if (picked.pointerOnly) {
       const resultAt = picked.end;
       const callId = entries[resultAt].toolResultFor;
       if (!callId) return null;
       const pairStart = callIndex.get(callId);
       if (pairStart === undefined || pairStart > resultAt) return null;
-      if (usedLongCut && longSpan && pairStart < longSpan.start) return null;
-      if (!pointerSpanAllowed(items, pairStart, resultAt, engine)) return null;
+      if (meta) meta.nextSearchEnd = pairStart - 1;
+      // 1.1.18 (#91): the pointer span closes forward over the rest of
+      // its tool pair (parallel calls share one assistant entry, so the
+      // oversized result's pair may end past picked.end), bounded by
+      // the long-read span or the reserved end.
+      let pairEnd = resultAt;
+      const baseMaxEnd = usedLongCut && longSpan ? longSpan.end : maxEnd;
+      const maxPairEnd = Math.min(baseMaxEnd, items.length - 1);
+      while (pairEnd < maxPairEnd && items[pairEnd].balancedAfter === false) {
+        pairEnd += 1;
+      }
+      if (items[pairEnd].balancedAfter === false) return null;
+      if (usedLongCut && longSpan && (pairStart < longSpan.start || pairEnd > longSpan.end)) return null;
+      if (!pointerSpanAllowed(items, pairStart, pairEnd, engine)) return null;
       if (!balancedBeforeAt[pairStart]) return null;
-      if (!isBalancedAfter(pairStart, resultAt)) return null;
+      if (meta) meta.nextSearchEnd = pairStart - 1;
       // 1.1.5 (#33): any identified failed tool result inside the pointer
       // span vetoes pointer-only; its diagnostics must go through buildCard.
-      for (let i = pairStart; i <= resultAt; i += 1) {
+      for (let i = pairStart; i <= pairEnd; i += 1) {
         if (entries[i].role === "toolResult" && isToolFailure(entries[i].text, entries[i].isError)) return null;
       }
-      const text = `${MARK}\n${pointerOnlyText(spanObjs(pairStart, resultAt))}`;
+      const text = `${MARK}\n${pointerOnlyText(spanObjs(pairStart, pairEnd))}`;
       const card: Card = {
         ok: true,
         failureDiagnosticsComplete: true,
@@ -385,60 +451,302 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
         needsBackup: false,
         text,
       };
-      return {
-        start: pairStart,
-        end: resultAt,
-        tokens: sumTokens(pairStart, resultAt),
-        after: afterOf(resultAt),
-        keptTokens: keptTokensAfter(resultAt),
-        card,
-        pointerOnly: true,
-      };
+      const tokens = sumTokens(pairStart, pairEnd);
+      const prefix = prefixOf(pairStart);
+      if (!cardSavesEnough(card.text, tokens, prefix, requireSizeCheck)) {
+        if (meta && !requireSizeCheck) {
+          meta.nonShrinkingChunk = buildEvaluatedChunk(pairStart, pairEnd, card, true);
+        }
+        return null;
+      }
+      return buildEvaluatedChunk(pairStart, pairEnd, card, true);
     }
 
     if (usedLongCut && longSpan && (picked.start < longSpan.start || picked.end > longSpan.end)) return null;
+    const candidateEnd = picked.end;
+    if (items[candidateEnd].balancedAfter === false) return null;
 
+    // 1.1.9 low-water expansion (restores the 1.0.6 rule), reshaped by
+    // 1.1.19: the left bound is now the newest checkpoint in the item
+    // list or the long-read span's start, and the card built during
+    // expansion is reused when the final start is the furthest one
+    // reached (furthestExpanded guard).
+    const boundaryFloor = items.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
+    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first);
+    const buildCardFor = (spanStart: number): Card =>
+      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd));
     let start = picked.start;
-    const finalEnd = picked.end;
-    if (isCheckpointEntry(entries[start])) return null;
-    // 1.1.9 low-water expansion (restores the 1.0.6 rule): grow the
-    // start left until the chunk rail, a checkpoint, a genuine user
-    // entry, the long-read span's own start, or a trial card rejection
-    // stops it; then shift right until the tool pairing balances.
-    let expandedTokens = sumTokens(start, finalEnd);
-    while (start > first) {
-      const previous = start - 1;
-      if (isCheckpointEntry(entries[previous])) break;
-      if (entries[previous].role === "user") break;
-      if (usedLongCut && longSpan && previous < longSpan.start) break;
-      const nextTokens = expandedTokens + entries[previous].tokens;
-      if (nextTokens > CHUNK_MAX) break;
-      const trial = buildCard(spanText(previous, finalEnd), liveText(previous, finalEnd), spanObjs(previous, finalEnd));
-      if (!trial.ok) break;
-      start = previous;
-      expandedTokens = nextTokens;
+    let card = buildCardFor(start);
+    if (card.ok === true) {
+      let expandedStart = start;
+      let expandedCard = card;
+      let expandedTokens = sumTokens(expandedStart, candidateEnd);
+      while (expandedStart > minAllowedStart) {
+        const previous = expandedStart - 1;
+        if (isCheckpointEntry(entries[previous])) break;
+        if (entries[previous].role === "user") break;
+        const nextTokens = expandedTokens + entries[previous].tokens;
+        if (nextTokens > CHUNK_MAX) break;
+        const trialCard = buildCardFor(previous);
+        if (trialCard.ok !== true) break;
+        expandedStart = previous;
+        expandedTokens = nextTokens;
+        expandedCard = trialCard;
+      }
+      const furthestExpanded = expandedStart;
+      while (expandedStart <= candidateEnd && !balancedBeforeAt[expandedStart]) {
+        expandedTokens -= entries[expandedStart].tokens;
+        expandedStart += 1;
+      }
+      if (expandedStart > candidateEnd) return null;
+      if (expandedStart !== start) {
+        card = expandedStart === furthestExpanded ? expandedCard : buildCardFor(expandedStart);
+        start = expandedStart;
+      }
+      if (card.ok !== true) return null;
+      if (meta) meta.nextSearchEnd = start - 1;
+      const tokens = sumTokens(start, candidateEnd);
+      const prefix = prefixOf(start);
+      if (!cardSavesEnough(card.text, tokens, prefix, requireSizeCheck)) {
+        if (meta && !requireSizeCheck) {
+          meta.nonShrinkingChunk = buildEvaluatedChunk(start, candidateEnd, card, false);
+        }
+        return null;
+      }
+      return buildEvaluatedChunk(start, candidateEnd, card, false);
     }
-    while (start <= finalEnd && !balancedBeforeAt[start]) {
-      expandedTokens -= entries[start].tokens;
-      start += 1;
+
+    // 1.1.19 card-guided right-trimming: the full span's card is vetoed
+    // (an older failed diagnostic or unresolved decision inside it),
+    // so binary-search the balanced start boundaries for the widest
+    // start whose card passes, then walk down for the longest suffix
+    // that still clears chunkMin, chunkMax and the size gate — the
+    // older blocker stays verbatim instead of vetoing the whole cut.
+    const lowerLimit = Math.max(picked.start, minAllowedStart - 1);
+    const allStarts: number[] = [];
+    for (let idx = candidateEnd; idx > lowerLimit; idx -= 1) {
+      if (!balancedBeforeAt[idx]) continue;
+      if (!pointerSpanAllowed(items, idx, candidateEnd, engine)) continue;
+      allStarts.push(idx);
     }
-    if (start > finalEnd) return null;
-    if (isCheckpointEntry(entries[start])) return null;
-    const card = buildCard(spanText(start, finalEnd), liveText(start, finalEnd), spanObjs(start, finalEnd));
-    if (!card.ok) return null;
-    if (!isBalancedAfter(start, finalEnd)) return null;
+    if (!allStarts.length) {
+      if (meta) meta.nextSearchEnd = picked.start - 1;
+      return null;
+    }
+    const cardCache = new Map<number, Card>();
+    const cardAt = (idx: number): Card => {
+      let cached = cardCache.get(idx);
+      if (!cached) {
+        cached = buildCardFor(idx);
+        cardCache.set(idx, cached);
+      }
+      return cached;
+    };
+    if (cardAt(allStarts[0]).ok !== true) {
+      if (meta) meta.nextSearchEnd = allStarts[0] - 1;
+      return null;
+    }
+    let lo = 0;
+    let hi = allStarts.length;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (cardAt(allStarts[mid]).ok === true) lo = mid;
+      else hi = mid;
+    }
+    const widestOkStart = allStarts[lo];
+    let sawNonShrinkingTrim = false;
+    for (let cursor = lo; cursor >= 0; cursor -= 1) {
+      const idx = allStarts[cursor];
+      if (entries[idx].role === "user") continue;
+      const trimmedGain = nonUserGainBetween(idx, candidateEnd);
+      if (trimmedGain < CHUNK_MIN) break;
+      const trimmedTokens = sumTokens(idx, candidateEnd);
+      if (trimmedTokens > CHUNK_MAX) continue;
+      const trimmedCard = cardAt(idx);
+      if (trimmedCard.ok !== true) continue;
+      const trimmedPrefix = prefixOf(idx);
+      if (!cardSavesEnough(trimmedCard.text, trimmedTokens, trimmedPrefix, true)) {
+        sawNonShrinkingTrim = true;
+        continue;
+      }
+      if (meta) {
+        meta.trimmed = true;
+        meta.nextSearchEnd = idx - 1;
+      }
+      return buildEvaluatedChunk(idx, candidateEnd, trimmedCard, false);
+    }
+    void sawNonShrinkingTrim;
+    if (meta) meta.nextSearchEnd = widestOkStart - 1;
+    return null;
+  };
+
+  // 1.1.19 multi-window ordinary drain: one selection pass now plans
+  // up to 8 ordinary windows leftward from the reserved end (48 steps),
+  // accumulating each window's net saving, so the pass can tell whether
+  // the planned cuts actually reach the keep rail. Only the oldest
+  // planned window is returned (packed forward over its neighbours
+  // when that saves at least as much); the caller's next pass re-plans
+  // from the new state. After the first window lands, later windows in
+  // the same pass stay inside the active user phase — the search floor
+  // locks to just after the newest user entry before that window.
+  interface WindowEntry {
+    chunk: Chunk;
+    startIndex: number;
+    endIndex: number;
+    saved: number;
+  }
+  const draining = cutOptions.drain === true ||
+    (typeof cutOptions.totalTokens === "number" && cutOptions.totalTokens >= URGENT_TOKENS);
+  const trimOldestWindowToDeficit = (entry: WindowEntry, deficitSaved: number): WindowEntry => {
+    if (!entry || entry.chunk.pointerOnly || deficitSaved <= 0) return entry;
+    const currentSaved = netSavedOf(entry.chunk.tokens, entry.chunk.card.text);
+    if (deficitSaved >= currentSaved) return entry;
+    const wStart = entry.startIndex;
+    const wEnd = entry.endIndex;
+    let runningTokens = 0;
+    let runningGain = 0;
+    for (let idx = wEnd; idx > wStart; idx -= 1) {
+      runningTokens += items[idx].tokens || 0;
+      if (items[idx].type !== "user" && items[idx].type !== "system") runningGain += items[idx].tokens || 0;
+      if (runningTokens < deficitSaved || runningGain < CHUNK_MIN) continue;
+      if (entries[idx].role === "user") continue;
+      if (!balancedBeforeAt[idx]) continue;
+      if (!pointerSpanAllowed(items, idx, wEnd, engine)) continue;
+      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd));
+      if (trimmedCard.ok !== true) continue;
+      const prefix = prefixOf(idx);
+      if (!cardSavesEnough(trimmedCard.text, runningTokens, prefix, true)) continue;
+      const trimmedSaved = netSavedOf(runningTokens, trimmedCard.text);
+      if (trimmedSaved < deficitSaved) continue;
+      return {
+        chunk: buildEvaluatedChunk(idx, wEnd, trimmedCard, false),
+        startIndex: idx,
+        endIndex: wEnd,
+        saved: trimmedSaved,
+      };
+    }
+    return entry;
+  };
+  const packOldestWindowForward = (entry: WindowEntry, maxPackEnd: number): WindowEntry => {
+    if (!entry || entry.chunk.pointerOnly) return entry;
+    const wStart = entry.startIndex;
+    let bestEnd = entry.endIndex;
+    let bestCard = entry.chunk.card;
+    let bestSaved = entry.saved;
+    let runningTokens = entry.chunk.tokens;
+    for (let idx = bestEnd + 1; idx <= maxPackEnd; idx += 1) {
+      if (isCheckpointEntry(entries[idx])) break;
+      if (entries[idx].role === "user") break;
+      runningTokens += items[idx].tokens || 0;
+      if (runningTokens > CHUNK_MAX) break;
+      if (items[idx].balancedAfter === false) continue;
+      if (!pointerSpanAllowed(items, wStart, idx, engine)) break;
+      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx));
+      if (packedCard.ok !== true) break;
+      if (!cardSavesEnough(packedCard.text, runningTokens, entry.chunk.prefix, true)) continue;
+      const packedSaved = netSavedOf(runningTokens, packedCard.text);
+      if (packedSaved < bestSaved) continue;
+      bestEnd = idx;
+      bestCard = packedCard;
+      bestSaved = packedSaved;
+    }
+    if (bestEnd === entry.endIndex) return entry;
+    const packedChunk = buildEvaluatedChunk(wStart, bestEnd, bestCard, false);
     return {
-      start,
-      end: finalEnd,
-      tokens: sumTokens(start, finalEnd),
-      after: afterOf(finalEnd),
-      keptTokens: keptTokensAfter(finalEnd),
-      card,
+      chunk: packedChunk,
+      startIndex: wStart,
+      endIndex: bestEnd,
+      saved: netSavedOf(packedChunk.tokens, packedChunk.card.text),
     };
   };
-  for (const { pick, usedLongCut } of candidates) {
-    const chunk = evaluate(pick, usedLongCut);
-    if (chunk) return chunk;
+  let untrimmedNonShrinkingFallback: Chunk | null = null;
+  const resolveOrdinaryWindow = (): WindowEntry | null => {
+    if (maxEnd < first || isCheckpointEntry(entries[maxEnd])) return null;
+    const planned: WindowEntry[] = [];
+    let accumulatedSaved = 0;
+    let searchEnd = maxEnd;
+    let minSearchStart = Math.max(first, floorCard + 1);
+    const MAX_ORDINARY_WINDOWS = 8;
+    const MAX_ORDINARY_STEPS = 48;
+    for (let step = 0;
+         step < MAX_ORDINARY_STEPS && planned.length < MAX_ORDINARY_WINDOWS && searchEnd >= minSearchStart;
+         step += 1) {
+      const picked = step === 0 && searchEnd === maxEnd && (!ordinaryPicked || ordinaryPicked.start >= minSearchStart)
+        ? ordinaryPicked
+        : selectCutIndexes(items, { ...cutOptions, minStart: minSearchStart, maxEnd: searchEnd });
+      if (!picked) break;
+      const meta: EvalMeta = { nextSearchEnd: picked.start - 1, trimmed: false, nonShrinkingChunk: null };
+      const chunk = evaluate(picked, false, { requireSizeCheck: step > 0, meta });
+      if (!chunk && step === 0 && !meta.trimmed && meta.nonShrinkingChunk && !untrimmedNonShrinkingFallback) {
+        untrimmedNonShrinkingFallback = meta.nonShrinkingChunk;
+      }
+      if (chunk) {
+        const startIndex = chunk.start;
+        if (planned.length > 0 && startIndex < minSearchStart) break;
+        const endIndex = chunk.end;
+        const saved = netSavedOf(chunk.tokens, chunk.card.text);
+        const entry: WindowEntry = { chunk, startIndex, endIndex, saved };
+        const prevAccumulatedSaved = accumulatedSaved;
+        planned.push(entry);
+        accumulatedSaved += saved;
+        if (planned.length === 1) {
+          // Once the active user phase yields a valid cut, multi-window
+          // drain stays inside that user phase instead of crossing
+          // backward into an earlier user turn's cached prefix.
+          let phaseUserFloor = -1;
+          for (let idx = startIndex - 1; idx >= 0; idx -= 1) {
+            if (entries[idx].role === "user") {
+              phaseUserFloor = idx;
+              break;
+            }
+          }
+          minSearchStart = Math.max(minSearchStart, phaseUserFloor + 1);
+        }
+        const needsMoreDrain = draining &&
+          typeof cutOptions.totalTokens === "number" &&
+          cutOptions.totalTokens - accumulatedSaved > KEEP_ROUND_TOKENS;
+        if (!needsMoreDrain) {
+          if (planned.length > 1 && draining && typeof cutOptions.totalTokens === "number") {
+            const deficitSaved = cutOptions.totalTokens - KEEP_ROUND_TOKENS - prevAccumulatedSaved;
+            planned[planned.length - 1] = trimOldestWindowToDeficit(entry, deficitSaved);
+          }
+          break;
+        }
+      }
+      const nextEnd = Number.isInteger(meta.nextSearchEnd) ? Math.min(meta.nextSearchEnd as number, picked.end - 1) : picked.start - 1;
+      if (nextEnd >= searchEnd || nextEnd < minSearchStart) break;
+      searchEnd = nextEnd;
+    }
+    if (!planned.length) return null;
+    const oldest = planned[planned.length - 1];
+    return planned.length > 1 ? packOldestWindowForward(oldest, planned[0].endIndex) : oldest;
+  };
+
+  // 1.1.19 selection order (replacing the 1.1.9/1.1.12 candidate
+  // list): the ordinary window is planned first; a long-read chunk
+  // preempts it only when it saves more and either ends no later than
+  // the ordinary window or finishes the drain by itself. If neither
+  // produces a cut, a stashed non-shrinking chunk is returned as the
+  // last resort and the caller's size gate refuses it there.
+  const ordinaryEntry = resolveOrdinaryWindow();
+  const longMeta: EvalMeta = { nonShrinkingChunk: null };
+  const longChunk = longPicked
+    ? evaluate(longPicked, true, { meta: longMeta })
+    : null;
+  if (ordinaryEntry && longChunk) {
+    const longSaved = netSavedOf(longChunk.tokens, longChunk.card.text);
+    const longFinishesDrain = !(draining &&
+      typeof cutOptions.totalTokens === "number" &&
+      cutOptions.totalTokens - longSaved > KEEP_ROUND_TOKENS);
+    if (longSaved > ordinaryEntry.saved &&
+        (longChunk.end <= ordinaryEntry.endIndex || longFinishesDrain)) {
+      return longChunk;
+    }
+    return ordinaryEntry.chunk;
   }
+  if (ordinaryEntry) return ordinaryEntry.chunk;
+  if (longChunk) return longChunk;
+  const nonShrinking = untrimmedNonShrinkingFallback || longMeta.nonShrinkingChunk;
+  if (nonShrinking) return nonShrinking;
   return null;
 }

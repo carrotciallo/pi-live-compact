@@ -149,7 +149,10 @@ export function hasProtectedToolFact(line: string): boolean {
 export function unresolvedAssistantDecision(line: string): boolean {
   const text = String(line || "");
   if (/方案\s*[A-Za-z0-9]/.test(text)) return true;
-  if (/(?:决定|采用|选用|选择|固定为|改用|切换到|定为)/.test(text)) return true;
+  // 1.1.19 narrows bare 选择: UI nouns (选择器/选择框/选择项/选择菜单/
+  // 选择列表/选择符) are not decisions, while 选择项目/选择框架/选择符合
+  // and the verb use still are.
+  if (/(?:决定|采用|选用|固定为|改用|切换到|定为)|选择(?!器|框(?!架)|项(?!目)|菜单|列表|符(?!合))/.test(text)) return true;
   return /\b(?:pinned\s+to|decid(?:e|ed|es)|adopt(?:ed|s)?|selected|choose|chosen|will\s+use|must\s+use)\b/i.test(text);
 }
 
@@ -668,6 +671,127 @@ export interface SelectCutOptions {
   urgentTokens?: number;
 }
 
+// 1.1.18 (#91): upstream's isUserBoundary also requires the host's
+// isGenuineUserBoundary classification; Pi items carry no such flag and
+// every user entry is a genuine boundary (PORTING.md #38), so the type
+// check alone is the faithful mapping.
+function isUserBoundaryItem(item: CutItem): boolean {
+  return item?.type === "user";
+}
+
+function findOversizedTool(
+  items: CutItem[],
+  end: number,
+  stopAt: number,
+  opts: { pointerMax: number; crossUser: boolean },
+): CutPick | null {
+  for (let index = end; index >= stopAt; index -= 1) {
+    if (items[index].checkpoint) break;
+    if (!opts.crossUser && isUserBoundaryItem(items[index])) break;
+    if (items[index].type === "tool" && (items[index].tokens || 0) > opts.pointerMax) {
+      return { start: index, end: index, tokens: items[index].tokens || 0, pointerOnly: true, gain: 0 };
+    }
+  }
+  return null;
+}
+
+function retreatBalancedEnd(items: CutItem[], end: number, stopAt: number, opts: { crossUser: boolean }): number {
+  let cursor = end;
+  while (cursor >= stopAt && items[cursor].balancedAfter === false) {
+    if (items[cursor].checkpoint) return -1;
+    if (!opts.crossUser && isUserBoundaryItem(items[cursor])) return -1;
+    cursor -= 1;
+  }
+  if (cursor < stopAt) return -1;
+  if (items[cursor].checkpoint) return -1;
+  if (!opts.crossUser && isUserBoundaryItem(items[cursor])) return -1;
+  return cursor;
+}
+
+function skipUnbalancedGroup(items: CutItem[], start: number, stopAt: number, opts: { crossUser: boolean }): number {
+  let cursor = start - 1;
+  while (cursor >= stopAt) {
+    if (items[cursor].checkpoint) return -1;
+    if (!opts.crossUser && isUserBoundaryItem(items[cursor])) return -1;
+    if (items[cursor].balancedBefore !== false) return cursor - 1;
+    cursor -= 1;
+  }
+  return -1;
+}
+
+// 1.1.18 (#91): balanced-span selection. The right end is first aligned
+// to a tool-pairing boundary, then the span grows left under chunkMax
+// and its left edge is advanced past any unbalanced head; when trimming
+// that head drops the candidate under chunkMin because one indivisible
+// tool group alone exceeds chunkMax, the search steps left past the
+// group instead of discarding the whole cut. Upstream's failure reasons
+// only feed its host decision log (not ported, PORTING.md #52), so the
+// span alone is returned here.
+export function selectBalancedSpan(
+  items: CutItem[],
+  initialEnd: number,
+  stopAt: number,
+  opts: { crossUser: boolean; chunkMin: number; chunkMax: number; pointerMax?: number; lastUser?: number },
+): CutPick | null {
+  const { crossUser, chunkMin, chunkMax } = opts;
+  const pointerMax = opts.pointerMax ?? chunkMax;
+  const lastUser = opts.lastUser ?? -1;
+  let end = initialEnd;
+  while (end >= stopAt) {
+    const alignedEnd = retreatBalancedEnd(items, end, stopAt, { crossUser });
+    if (alignedEnd < stopAt) break;
+    end = alignedEnd;
+    if (crossUser && (isUserBoundaryItem(items[end]) || items[end].untrustedNotice)) {
+      end -= 1;
+      continue;
+    }
+    if (cutCrossesNewerCheckpoint(items, end)) return null;
+    if ((items[end].tokens || 0) > chunkMax) {
+      end -= 1;
+      if (end >= stopAt && (items[end].checkpoint || (!crossUser && isUserBoundaryItem(items[end])))) break;
+      continue;
+    }
+    const raw = expandBack(items, end, stopAt, { crossUser, chunkMax });
+    let start = Math.max(stopAt, raw.start);
+    while (start <= end && (items[start].balancedBefore === false
+        || (start > raw.start && isUserBoundaryItem(items[start])))) {
+      start += 1;
+    }
+    if (start <= end) {
+      const tokens = spanTokens(items, start, end);
+      const gain = nonUserGain(items, start, end);
+      if (tokens <= chunkMax && gain >= chunkMin && balancedPick(items, start, end)) {
+        if (!(lastUser >= start && lastUser <= end)) {
+          return { start, end, tokens, gain };
+        }
+      }
+    }
+    // If trimming an unbalanced leading edge drops the candidate below
+    // chunkMin (for example, a single multi-node tool-call/result group
+    // exceeds chunkMax jointly while neither node exceeds pointerMax),
+    // step left past that indivisible group and look for the newest
+    // balanced span before it.
+    if (raw.start < start && items[raw.start].balancedBefore === false) {
+      const prevEnd = skipUnbalancedGroup(items, raw.start, stopAt, { crossUser });
+      if (prevEnd < stopAt || prevEnd >= end) break;
+      end = prevEnd;
+      continue;
+    }
+    if (raw.start > stopAt) {
+      const blocker = items[raw.start - 1];
+      const blockedByMax = raw.tokens + (blocker.tokens || 0) > chunkMax;
+      const pointerableBlocker = blocker.type === "tool" && (blocker.tokens || 0) > pointerMax;
+      if (blockedByMax && !pointerableBlocker && blocker.balancedBefore === false &&
+          !blocker.checkpoint && (crossUser || !isUserBoundaryItem(blocker))) {
+        end = raw.start - 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return null;
+}
+
 export function selectCutIndexes(items: CutItem[], opts: SelectCutOptions = {}): CutPick | null {
   const engine = opts.engine ?? "cloud";
   const chunkMin = opts.chunkMin ?? 1000;
@@ -698,56 +822,87 @@ export function selectCutIndexes(items: CutItem[], opts: SelectCutOptions = {}):
   if (cutCrossesNewerCheckpoint(items, end)) return null;
   if (!cloud) {
     if (lastUser >= 0 && end <= lastUser) return null;
-    if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") return { start: end, end, tokens: items[end].tokens || 0, pointerOnly: true, gain: 0 };
-    if ((items[end].tokens || 0) > chunkMax) return null;
-    const local = expandBack(items, end, Math.max(lowerBound, floor, lastUser), { crossUser: false, chunkMax });
-    if (local.gain < chunkMin || !balancedPick(items, local.start, local.end)) return null;
-    return local;
-  }
-  // In a drain, an oversized result is pointerised only inside the current
-  // tail segment: the scan stops at a checkpoint or a user message.
-  let pointer: CutPick | null = null;
-  for (let index = end; index >= lowerBound; index -= 1) {
-    if (items[index].checkpoint || items[index].type === "user") break;
-    if (items[index].type === "tool" && (items[index].tokens || 0) > pointerMax) {
-      pointer = { start: index, end: index, tokens: items[index].tokens || 0, pointerOnly: true, gain: 0 };
-      break;
+    // 1.1.18: the local stop is lastUser + 1 — a span may start right
+    // after the latest user, never on it.
+    const localStop = Math.max(lowerBound, floor, lastUser + 1);
+    if (end < localStop) return null;
+    if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool" && items[end].balancedAfter !== false) {
+      return { start: end, end, tokens: items[end].tokens || 0, pointerOnly: true, gain: 0 };
     }
-  }
-  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") return { start: end, end, tokens: items[end].tokens || 0, pointerOnly: true, gain: 0 };
-  const phase = expandBack(items, end, lowerBound, { crossUser: false, chunkMax });
-  // First prefer the newest phase after the latest user boundary.
-  if (phase.gain >= chunkMin) {
-    if (phase.tokens <= chunkMax && balancedPick(items, phase.start, phase.end)
-        && !(lastUser >= phase.start && lastUser <= phase.end)) return phase;
+    const localPointer = findOversizedTool(items, end, localStop, { pointerMax, crossUser: false });
+    const local = selectBalancedSpan(items, end, localStop, { crossUser: false, chunkMin, chunkMax, pointerMax, lastUser });
+    if (local) return local;
+    if (localPointer) return localPointer;
     return null;
   }
-  // 1.1.8 cloud fallback: the newest phase is too small, so retreat
-  // before the latest user and compact an older span. The latest user
-  // itself stays out of the span. Crossing further back is governed by
-  // expandBack's untrustedNotice guard: in Pi every user entry is
-  // untrusted (PORTING.md #38, mapping A), so the fallback span is the
-  // inter-user segment ending at the retreated end and never includes
-  // a user entry. (Bare plan-level items without classification behave
-  // like upstream's legacy callers and may cross, exactly as upstream's
-  // v107 tests pin.)
+  const phaseStop = lastUser >= 0 && end > lastUser ? Math.max(lowerBound, lastUser + 1) : lowerBound;
+  const pointer = findOversizedTool(items, end, phaseStop, { pointerMax, crossUser: false });
+  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool" && items[end].balancedAfter !== false) {
+    return { start: end, end, tokens: items[end].tokens || 0, pointerOnly: true, gain: 0 };
+  }
+  const phase = selectBalancedSpan(items, end, phaseStop, { crossUser: false, chunkMin, chunkMax, pointerMax, lastUser });
+  // Prefer the newest balanced phase after the latest user boundary,
+  // falling back to an oversized tool pointer in that same phase
+  // instead of discarding the cut (1.1.18).
+  if (phase) return phase;
+  if (pointer) return pointer;
+
+  // 1.1.8 cloud fallback: the newest phase holds no legal balanced
+  // span, so retreat before the latest user and compact an older tool
+  // span. The latest user itself stays out of the span; crossing
+  // further back is governed by selectBalancedSpan's crossUser walk —
+  // in Pi every user entry is untrusted (PORTING.md #38, mapping A),
+  // so the fallback span never includes a user entry.
   end = retreatBefore(items, end, lastUser);
-  if (end < lowerBound || end < floor) return pointer;
+  const crossUserFloor = Math.max(lowerBound, floor);
+  if (end < crossUserFloor) return null;
   // Retreating before the latest user can move the candidate to the
   // left of a newer checkpoint: that span is already in the cached
   // prefix and is not a legal fallback cut.
-  if (cutCrossesNewerCheckpoint(items, end)) return pointer;
-  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") {
+  if (cutCrossesNewerCheckpoint(items, end)) return null;
+  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool" && items[end].balancedAfter !== false) {
     return { start: end, end, tokens: items[end].tokens || 0, pointerOnly: true, gain: 0 };
   }
-  const crossUserFloor = Math.max(lowerBound, floor);
-  const extended = expandBack(items, end, crossUserFloor - 1, { crossUser: true, chunkMax });
-  if (extended.start < crossUserFloor) extended.start = crossUserFloor;
-  extended.gain = nonUserGain(items, extended.start, extended.end);
-  extended.tokens = spanTokens(items, extended.start, extended.end);
-  if (extended.tokens > chunkMax || extended.gain < chunkMin || !balancedPick(items, extended.start, extended.end)) return pointer;
-  if (lastUser >= extended.start && lastUser <= extended.end) return pointer;
-  return extended;
+  const extendedPointer = findOversizedTool(items, end, crossUserFloor, { pointerMax, crossUser: true });
+  const extended = selectBalancedSpan(items, end, crossUserFloor, { crossUser: true, chunkMin, chunkMax, pointerMax, lastUser });
+  if (extended) return extended;
+  if (extendedPointer) return extendedPointer;
+  return null;
+}
+
+function formatTokenCount(value: number): string {
+  return String(Math.max(0, Math.round(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+// 可选的切后静态用量快照行（由 SPINE_CARD_USAGE=1 在提交阶段显式启用）。
+// Optional static post-cut usage snapshot line (enabled only via
+// SPINE_CARD_USAGE=1 at commit time; 1.1.18 #89, PORTING.md #53).
+const CARD_USAGE_PREFIX = "上下文快照（本刀切后估算，非实时）：";
+
+export function formatCardUsageLine(usage: { usedTokens?: unknown; contextWindow?: unknown } | null | undefined): string {
+  const { usedTokens, contextWindow } = usage && typeof usage === "object" ? usage : {};
+  if (typeof usedTokens !== "number" || !Number.isFinite(usedTokens) || usedTokens < 0) return "";
+  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) return "";
+  const used = Math.max(0, Math.round(usedTokens));
+  const windowTokens = Math.round(contextWindow);
+  if (windowTokens <= 0) return "";
+  const ratio = (used / windowTokens) * 100;
+  if (!Number.isFinite(ratio)) return "";
+  return `${CARD_USAGE_PREFIX}约 ${formatTokenCount(used)} / ${formatTokenCount(windowTokens)} tokens（${ratio.toFixed(1)}%）。`;
+}
+
+export function insertCardUsageLine(text: string, usage: { usedTokens?: unknown; contextWindow?: unknown }): string {
+  if (typeof text !== "string" || !text.startsWith(`${MARK}\n`)) return text;
+  const keptIndex = text.indexOf("\nKept lines:\n");
+  if (keptIndex < 0) return text;
+  const header = text.slice(0, keptIndex);
+  if (header.includes(`\n${CARD_USAGE_PREFIX}`)) return text;
+  const line = formatCardUsageLine(usage);
+  if (!line) return text;
+  const match = /^Matched lines:[^\n]*$/m.exec(header);
+  if (!match) return text;
+  const insertAt = match.index + match[0].length;
+  return `${text.slice(0, insertAt)}\n${line}${text.slice(insertAt)}`;
 }
 
 export function pointerSpanAllowed(items: CutItem[], start: number, end: number, engine: Engine = "cloud"): boolean {

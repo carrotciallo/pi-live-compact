@@ -213,12 +213,32 @@ test("cloud drain pointerises an oversized result before the kept rounds", () =>
   assert.ok(!chunk.card.text.includes("huge output"));
 });
 
-test("pointer cut is refused when a sibling call's result lands outside the span", () => {
+test("pointer cut closes forward over a sibling call's result (1.1.18 #91)", () => {
+  // Before 1.1.18 this returned null: the oversized result's pair did
+  // not balance at picked.end because its parallel sibling's result
+  // landed one entry later. Upstream now extends pairEnd forward over
+  // the rest of the pair (bounded by the reserved end) and cuts the
+  // closed span.
   const entries = sequenced([
     ...base(),
     entry({ id: "ap", text: "calling", tokens: 100, toolCalls: ["cp1", "cp2"], call: null }),
     entry({ id: "tp1", role: "toolResult", text: "huge output", tokens: 40000, toolResultFor: "cp1", call: { id: "cp1", name: "read", command: "big.ts" } }),
     entry({ id: "tp2", role: "toolResult", text: "small", tokens: 200, toolResultFor: "cp2", call: { id: "cp2", name: "bash", command: "ls" } }),
+    ...rounds(3, 5000, 20),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  const chunk = selectNewestChunk(entries, { engine: "cloud", totalTokens: 45000 });
+  assert.ok(chunk);
+  assert.equal(chunk.pointerOnly, true);
+  assert.equal(entries[chunk.start].id, "ap");
+  assert.equal(entries[chunk.end].id, "tp2");
+});
+
+test("pointer cut is refused when a sibling call's result never lands", () => {
+  const entries = sequenced([
+    ...base(),
+    entry({ id: "ap", text: "calling", tokens: 100, toolCalls: ["cp1", "cp2"], call: null }),
+    entry({ id: "tp1", role: "toolResult", text: "huge output", tokens: 40000, toolResultFor: "cp1", call: { id: "cp1", name: "read", command: "big.ts" } }),
     ...rounds(3, 5000, 20),
     entry({ id: "a9", text: "done", tokens: 50 }),
   ]);
@@ -420,4 +440,41 @@ test("interleaved entry between toolCall and toolResult is not a balanced cut st
   // Because c1 is still open at "note", balancedBeforeAt["note"] is false,
   // preventing a cut that would delete t1 while leaving a1 dangling.
   assert.equal(selectNewestChunk(entries, { engine: "local" }), null);
+});
+
+test("card-guided right-trimming recovers a suffix past a vetoed decision line (1.1.19)", () => {
+  // The picked span [a1..t2] is vetoed because a1 carries an unresolved
+  // decision line. Before 1.1.19 the whole pass returned null; now the
+  // evaluator binary-searches balanced starts and cuts the longest
+  // clean suffix [a2..t2], leaving the decision entry live.
+  const entries = sequenced([
+    ...base(),
+    entry({ id: "a1", text: "决定采用 Postgres 存会话。", tokens: 100, toolCalls: ["c1"], call: null }),
+    entry({ id: "t1", role: "toolResult", text: CODE_TEXT, tokens: 15000, toolResultFor: "c1", call: { id: "c1", name: "bash", command: "npm test" } }),
+    entry({ id: "a2", text: "calling", tokens: 100, toolCalls: ["c2"], call: null }),
+    entry({ id: "t2", role: "toolResult", text: CODE_TEXT, tokens: 15000, toolResultFor: "c2", call: { id: "c2", name: "bash", command: "npm test" } }),
+    ...rounds(3, 15000, 3),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  const chunk = selectNewestChunk(entries, { engine: "local" });
+  assert.ok(chunk);
+  assert.equal(entries[chunk.start].id, "a2");
+  assert.equal(entries[chunk.end].id, "t2");
+});
+
+test("multi-window drain returns the oldest planned window, not the newest (1.1.19)", () => {
+  // One 60K phase in a 100K drain: the pass plans two windows
+  // ([a3..t4] then [a1..t2]) because the first window's saving does
+  // not reach the keep rail, and returns the oldest one. Before
+  // 1.1.19 selection returned the newest span [a3..t4] directly.
+  const entries = sequenced([
+    ...base(),
+    ...rounds(4, 15000, 1),
+    ...rounds(3, 5000, 5),
+    entry({ id: "a9", text: "done", tokens: 50 }),
+  ]);
+  const chunk = selectNewestChunk(entries, { engine: "cloud", totalTokens: 100000, drain: true });
+  assert.ok(chunk);
+  assert.equal(entries[chunk.start].id, "a1");
+  assert.equal(entries[chunk.end].id, "t2");
 });
