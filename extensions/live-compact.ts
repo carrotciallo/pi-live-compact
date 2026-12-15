@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.19
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.20
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -66,7 +66,14 @@
 // card is vetoed, ordinary drain plans multiple windows per pass and
 // returns the oldest (packed forward), the long-read preemption compares
 // net savings, and bare 选择 stops matching UI nouns like 选择器
-// (PORTING.md #54).
+// (PORTING.md #54). 1.1.20 adds mid-turn cuts (PORTING.md #56): a
+// turn_end that still carries tool results is Pi's step boundary, so
+// it runs a restricted single-cut pass — long reads stay reserved, a
+// per-run step/rewrite budget applies, and the card folds paired tool
+// evidence with seq pointers and file targets — while the run's final
+// turn_end keeps the full maintenance below. SPINE_MID_TURN=0 turns
+// the mid-turn pass off. The same release reworks the 选择 noun test
+// per occurrence (scientific 正选择/多样选择 are nouns, PORTING.md #57).
 //
 // No model is called for the cuts themselves, exactly like the original's
 // spine cuts. When the card gate refuses (prose-heavy span), nothing is cut
@@ -98,7 +105,20 @@ import {
   type ProjectedCompactionEntry,
 } from "./cooldown.ts";
 import { RecallStore, recallHint, recallResult, type RecallItem } from "./recall.ts";
-import { KEEP_ROUND_TOKENS, selectNewestChunk, URGENT_TOKENS, type CallInfo, type SpanEntry } from "./select.ts";
+import {
+  KEEP_ROUND_TOKENS,
+  MID_TURN_MAX_CUTS,
+  MID_TURN_MIN_GAIN,
+  MID_TURN_REWRITE_LIMIT,
+  MID_TURN_STEP_GAP,
+  MID_TURN_WINDOW,
+  midTurnSkipReason,
+  selectNewestChunk,
+  URGENT_TOKENS,
+  type CallInfo,
+  type Chunk,
+  type SpanEntry,
+} from "./select.ts";
 
 const BIG_GATE = 650000;
 const MAX_TAIL = 2200;
@@ -139,6 +159,11 @@ interface PiContext {
 
 interface TurnEndEvent {
   context?: { contextEntries?: ProjectedEntry[] };
+  // Pi's real event also carries these; a non-empty toolResults marks a
+  // step boundary inside a run (the loop continues), an empty one the
+  // run's final turn.
+  turnIndex?: number;
+  toolResults?: unknown[];
 }
 
 interface ContextEditDraft {
@@ -222,10 +247,22 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
         toolCalls.push(block.id);
         if (!callIndex.has(block.id)) {
           const name = typeof block.name === "string" ? block.name : "";
+          // 1.1.20: the structured file target of a call, projected
+          // onto mid-turn cards only (select.ts gates it). Pi's file
+          // tools take `path`; accept the common spellings.
+          let filePath: string | undefined;
+          const args = block.arguments;
+          if (args && typeof args === "object") {
+            const record = args as Record<string, unknown>;
+            if (typeof record.path === "string") filePath = record.path;
+            else if (typeof record.filePath === "string") filePath = record.filePath;
+            else if (typeof record.file_path === "string") filePath = record.file_path;
+          }
           callIndex.set(block.id, {
             id: block.id,
             name,
             command: callCommand(name, block.arguments),
+            filePath,
           });
         }
       }
@@ -289,6 +326,9 @@ export default function liveCompact(pi: PiExtensionAPI) {
   // session_start so switching sessions in one Pi process never leaks state.
   let turnBase: number | null = null;
   let maxTurnGrowth = 0;
+  // 1.1.20 mid-turn budget, per run: attempts are spaced by steps and
+  // each committed cut charges its rewrite against a rolling window.
+  let midBudget: { nextStep: number; charges: { step: number; rewrite: number }[]; after: number | null } | null = null;
   // Cooldown tracker: restored official compactions only prime the
   // baseline; each live one yields exactly one pass (PORTING.md #27).
   let compactionTracker = createOfficialCompactionTracker();
@@ -305,6 +345,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     turnBase = null;
     maxTurnGrowth = 0;
+    midBudget = null;
     compactionTracker = createOfficialCompactionTracker();
     bindStore(ctx);
   });
@@ -342,8 +383,13 @@ export default function liveCompact(pi: PiExtensionAPI) {
       turnBase = hostTotal;
       maxTurnGrowth = 0;
     };
-    if (hostTotal < MIN_PRESSURE || hostTotal >= BIG_GATE) {
-      settleTurnBaseline();
+    // 1.1.20: a turn_end still carrying tool results is a step boundary
+    // inside a run — upstream's pre-step point. Mid-run passes never
+    // settle the turn baseline or the growth tracker; those belong to
+    // the run's final turn_end.
+    const midRun = Array.isArray(event.toolResults) && event.toolResults.length > 0;
+    if (hostTotal >= BIG_GATE) {
+      if (!midRun) settleTurnBaseline();
       return;
     }
 
@@ -353,14 +399,110 @@ export default function liveCompact(pi: PiExtensionAPI) {
     // restored history and never yields.
     const official = latestOfficialCompaction(projected);
     if (compactionTracker.observe(official)) {
-      settleTurnBaseline();
+      if (!midRun) settleTurnBaseline();
       return;
     }
     if (inCooldownWindow(official, COOLDOWN_MS)) {
-      settleTurnBaseline();
+      if (!midRun) settleTurnBaseline();
       return;
     }
 
+    // Shared card assembly for both passes: archive the span's largest
+    // tool results and name their recall refs on the card (PORTING
+    // #19), then the opt-in usage snapshot line (1.1.18 #89). Returns
+    // null when the framed card does not shrink its span.
+    const assembleCard = (entriesNow: SpanEntry[], chunk: Chunk, totalForUsage: number, isDrain: boolean) => {
+      const span = entriesNow.slice(chunk.start, chunk.end + 1);
+      let cardText = chunk.card.text;
+      const recallItems: RecallItem[] = span
+        .filter((entry) => entry.role === "toolResult" && entry.text.length > 0)
+        .sort((a, b) => b.text.length - a.text.length)
+        .slice(0, 3)
+        .map((entry) => {
+          const name = entry.call?.name || "tool";
+          const cmd = entry.call?.command || "";
+          return {
+            id: entry.id,
+            label: cmd && cmd !== name ? `${name} "${cmd}"` : name,
+            text: entry.text,
+          };
+        });
+      if (recallItems.length > 0) cardText += `\n${recallHint(recallItems)}`;
+      const cardTokens = estimateTokens(cardText);
+      if (cardTokens >= chunk.tokens) return null;
+      // The snapshot line is dropped again if it would bust the
+      // card-size budget or the drain minimum-saved guard; pointer
+      // cards never get it.
+      if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true) {
+        let contextWindow: number | undefined;
+        try {
+          const live = ctx.getContextUsage?.();
+          contextWindow = typeof live?.contextWindow === "number" ? live.contextWindow : undefined;
+        } catch {
+          // Usage lookup must never break a turn; the line is skipped.
+        }
+        const usedTokens = Math.max(0, totalForUsage - chunk.tokens + cardTokens);
+        const withUsage = insertCardUsageLine(cardText, { usedTokens, contextWindow });
+        if (withUsage !== cardText) {
+          const usageTokens = estimateTokens(withUsage);
+          const bustsBudget = usageTokens >= chunk.tokens ||
+            (isDrain && chunk.prefix > 0 && chunk.tokens - usageTokens < Math.ceil(chunk.tokens * 0.01));
+          if (!bustsBudget) {
+            return { span, cardText: withUsage, cardTokens: usageTokens, recallItems };
+          }
+        }
+      }
+      return { span, cardText, cardTokens, recallItems };
+    };
+    const draftsFor = (span: SpanEntry[], cardText: string): ContextEditDraft[] =>
+      span.map((entry, i) => (
+        i === 0
+          ? { type: "context_edit" as const, targetId: entry.id, replacement: { content: [{ type: "text" as const, text: cardText }] } }
+          : { type: "context_edit" as const, targetId: entry.id, replacement: null }
+      ));
+
+    if (midRun) {
+      // 1.1.20 mid-turn pass (PORTING.md #56): one restricted cut at a
+      // step boundary. SPINE_MID_TURN=0 restores turn-end-only cuts.
+      if (process.env.SPINE_MID_TURN === "0") return;
+      const step = typeof event.turnIndex === "number" && Number.isSafeInteger(event.turnIndex) && event.turnIndex >= 0
+        ? event.turnIndex + 1
+        : -1;
+      if (step === 1) midBudget = null;
+      if (step < 1) return;
+      const budget = midBudget ?? (midBudget = { nextStep: 1, charges: [], after: null });
+      if (step < budget.nextStep) return;
+      const charges = budget.charges.filter((charge) => step - charge.step < MID_TURN_WINDOW);
+      const spent = charges.reduce((sum, charge) => sum + charge.rewrite, 0);
+      if (charges.length >= MID_TURN_MAX_CUTS || spent >= MID_TURN_REWRITE_LIMIT) return;
+      if (budget.after !== null && hostTotal < budget.after + MID_TURN_MIN_GAIN) return;
+      if (!(hostTotal >= URGENT_TOKENS && hostTotal >= MIN_PRESSURE &&
+            hostTotal > KEEP_ROUND_TOKENS && hostTotal < BIG_GATE)) return;
+      // The attempt itself consumes the step gap, profitable or not;
+      // only a committed cut spends rewrite budget, and a failed pass
+      // never touches the turn-end retry state.
+      budget.charges = charges;
+      budget.nextStep = step + MID_TURN_STEP_GAP;
+      const { engine } = engineFor(ctx);
+      const chunk = selectNewestChunk(work, { engine, totalTokens: hostTotal, drain: true, midTurn: true });
+      if (!chunk) return;
+      const assembled = assembleCard(work, chunk, hostTotal, true);
+      if (!assembled) return;
+      if (midTurnSkipReason(chunk, hostTotal, assembled.cardTokens, spent)) return;
+      for (const item of assembled.recallItems) store.put(item);
+      budget.after = Math.max(0, hostTotal - chunk.tokens + assembled.cardTokens);
+      budget.charges.push({ step, rewrite: Math.max(0, budget.after - chunk.prefix) });
+      ctx.ui?.notify?.(`spine mid-turn cut total=${hostTotal} -> ${budget.after}`, "info");
+      return { entries: draftsFor(assembled.span, assembled.cardText) };
+    }
+
+    // The run is over: the mid-turn budget dies with it, and the full
+    // turn-end maintenance runs as before.
+    midBudget = null;
+    if (hostTotal < MIN_PRESSURE) {
+      settleTurnBaseline();
+      return;
+    }
     const { engine } = engineFor(ctx);
     const growth = Math.max(0, hostTotal - (turnBase ?? hostTotal));
     maxTurnGrowth = Math.max(maxTurnGrowth, growth);
@@ -381,60 +523,11 @@ export default function liveCompact(pi: PiExtensionAPI) {
       if (!chunk) break;
       const tailBeyondKept = chunk.after - (chunk.keptTokens || 0);
       if (!drain && tailBeyondKept > MAX_TAIL && simTotal < URGENT_TOKENS) break;
-      const span = work.slice(chunk.start, chunk.end + 1);
-      let cardText = chunk.card.text;
-      // Archive the span's largest tool results and name their recall
-      // refs on the card, so cut content stays reachable by tool call
-      // instead of by re-reading the source (PORTING #19).
-      const recallItems: RecallItem[] = span
-        .filter((entry) => entry.role === "toolResult" && entry.text.length > 0)
-        .sort((a, b) => b.text.length - a.text.length)
-        .slice(0, 3)
-        .map((entry) => {
-          const name = entry.call?.name || "tool";
-          const cmd = entry.call?.command || "";
-          return {
-            id: entry.id,
-            label: cmd && cmd !== name ? `${name} "${cmd}"` : name,
-            text: entry.text,
-          };
-        });
-      if (recallItems.length > 0) cardText += `\n${recallHint(recallItems)}`;
-      let cardTokens = estimateTokens(cardText);
-      if (cardTokens >= chunk.tokens) break;
-      // 1.1.18 (#89, PORTING.md #53): with SPINE_CARD_USAGE=1 the card
-      // gains a static post-cut usage snapshot line at commit time,
-      // estimated from this pass's simulated total. The line is dropped
-      // again if it would bust the card-size budget or the drain
-      // minimum-saved guard; pointer cards never get it.
-      if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true) {
-        let contextWindow: number | undefined;
-        try {
-          const live = ctx.getContextUsage?.();
-          contextWindow = typeof live?.contextWindow === "number" ? live.contextWindow : undefined;
-        } catch {
-          // Usage lookup must never break a turn; the line is skipped.
-        }
-        const usedTokens = Math.max(0, simTotal - chunk.tokens + cardTokens);
-        const withUsage = insertCardUsageLine(cardText, { usedTokens, contextWindow });
-        if (withUsage !== cardText) {
-          const usageTokens = estimateTokens(withUsage);
-          const bustsBudget = usageTokens >= chunk.tokens ||
-            (drain && chunk.prefix > 0 && chunk.tokens - usageTokens < Math.ceil(chunk.tokens * 0.01));
-          if (!bustsBudget) {
-            cardText = withUsage;
-            cardTokens = usageTokens;
-          }
-        }
-      }
+      const assembled = assembleCard(work, chunk, simTotal, drain);
+      if (!assembled) break;
+      const { span, cardText, cardTokens, recallItems } = assembled;
       for (const item of recallItems) store.put(item);
-      for (let i = 0; i < span.length; i += 1) {
-        drafts.push(
-          i === 0
-            ? { type: "context_edit", targetId: span[i].id, replacement: { content: [{ type: "text", text: cardText }] } }
-            : { type: "context_edit", targetId: span[i].id, replacement: null },
-        );
-      }
+      drafts.push(...draftsFor(span, cardText));
       const cardEntry: SpanEntry = {
         id: span[0].id,
         role: "assistant",

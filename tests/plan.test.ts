@@ -783,3 +783,66 @@ test("unresolvedAssistantDecision: bare 选择 no longer matches UI nouns (1.1.1
   assert.equal(unresolvedAssistantDecision("从列表中选择一项"), true);
   assert.equal(unresolvedAssistantDecision("我们选择 Postgres"), true);
 });
+
+test("scientific selection nouns are not decisions; action contexts still are (1.1.20 #91)", () => {
+  // 正选择 / 多样选择 as evolutionary-biology terms, with a qualifier
+  // before and a boundary after, are nouns — the line is prose.
+  assert.equal(unresolvedAssistantDecision("实验组经历了正选择，ω > 1"), false);
+  assert.equal(unresolvedAssistantDecision("未发现多样选择信号"), false);
+  // 正 as "currently" with a real object stays a decision.
+  assert.equal(unresolvedAssistantDecision("我正选择候选人作为对照"), true);
+  // A widget noun used as the object of an action stays a decision.
+  assert.equal(unresolvedAssistantDecision("选择菜单中的第三项"), true);
+  assert.equal(unresolvedAssistantDecision("请在选择框中选择"), true);
+});
+
+test("mid-turn card folds paired tool evidence with seq pointers and file targets (1.1.20)", () => {
+  const spans: CardSpan[] = ["write", "edit", "read", "bash"].map((name, i) => ({
+    role: "tool",
+    seq: 12 + i,
+    callSeq: 11,
+    toolCallId: `file-${i}`,
+    turn: 3,
+    name,
+    command: name === "bash" ? "npm run build" : name,
+    isError: i === 1,
+    filePath: ["src/a.ts", "src/b.ts", "src/组件.tsx", "ignored.txt"][i],
+    text: i === 1 ? "Error: incomplete edit" : "done",
+  }));
+  const normal = buildCard("", "", spans);
+  const mid = buildCard("", "", spans, { midTurn: true });
+  assert.equal(mid.ok, true);
+  assert.ok(mid.text.includes("工具证据按原顺序记录。完成仅表示当时的调用结束，文件状态以之后的修改和验证为准。"));
+  assert.ok(mid.text.includes("Error: incomplete edit"));
+  // Every span is paired, so the pointer section is omitted entirely.
+  assert.ok(!mid.text.includes("原文指针:"));
+  const evidence = mid.text.split("工具证据:\n")[1].split("\n后台任务:")[0];
+  for (const [i, span] of spans.entries()) {
+    const line = evidence.split("\n").find((s) => s.endsWith(`[file-${i}]`));
+    assert.ok(line?.includes(`seq 11 -> result ${span.seq}`), line);
+    if (i !== 3) assert.ok(line?.includes(span.filePath as string), line);
+    assert.ok(line?.includes(i === 1 ? "失败" : "完成"));
+  }
+  assert.match(evidence, /bash `npm run build`/);
+  // The bash call's filePath is not a file operation target.
+  assert.ok(!mid.text.includes("ignored.txt"));
+  // The turn-end card never projects file targets.
+  assert.ok(!normal.text.includes("src/a.ts"));
+});
+
+test("mid-turn file labels are bounded, relative and never promote an unknown call (1.1.20)", () => {
+  const tool: CardSpan = { role: "tool", name: "edit", command: "edit", callSeq: 3, seq: 4, turn: 2, text: "OK", toolCallId: "edit-1" };
+  const card = (fields: Partial<CardSpan>) => buildCard("", "", [{ ...tool, ...fields }], { midTurn: true }).text;
+  for (const filePath of ["/private/a.txt", "../a.ts", "x/../a.js", "x//a.ts", ".env", "x/.env.local", "x/api.key",
+    "x/credentials.json", "x/test.pem", "a".repeat(100) + ".js"]) {
+    assert.equal(card({ filePath }), card({}), filePath);
+  }
+  // An unpaired result keeps a plain pointer and never shows the target.
+  const unpaired = card({ filePath: "src/a.ts", callSeq: undefined });
+  assert.ok(!unpaired.includes("src/a.ts"));
+  assert.ok(unpaired.includes("seq ? -> result 4"));
+  // An unknown call gets no folded evidence line, only the pointer.
+  const unknown = card({ filePath: "src/a.ts", known: false });
+  assert.ok(!unknown.includes("src/a.ts"));
+  assert.ok(unknown.includes("seq 3 -> result 4"));
+});

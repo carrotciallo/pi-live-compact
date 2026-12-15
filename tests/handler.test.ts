@@ -152,6 +152,69 @@ test("toolCall arguments contribute to entry token estimation", async (t) => {
   assert.equal(result.entries[0].targetId, "a0");
 });
 
+function fillerLines(count: number): string {
+  return Array.from({ length: count }, (_, i) => `filler line ${i} about the archive service and its daily snapshots`).join("\n");
+}
+
+// Mid-turn fixture (1.1.20): round A (~21k tokens) stays as the retained
+// prefix, round B (~29k) is the cuttable span, rounds C-E are the
+// reserved tail. The projection ends at a tool result, as a step
+// boundary inside a run does.
+function projectedMidTurn() {
+  const entries: any[] = [
+    { sourceEntry: { id: "sys" }, messages: [{ role: "system", content: [{ type: "text", text: "system prompt" }] }] },
+    { sourceEntry: { id: "u1" }, messages: [{ role: "user", content: [{ type: "text", text: "do the long work" }] }] },
+  ];
+  const sizes: [string, number][] = [["A", 1300], ["B", 1800], ["C", 20], ["D", 20], ["E", 20]];
+  for (const [name, lines] of sizes) {
+    entries.push({
+      sourceEntry: { id: `a${name}` },
+      messages: [{ role: "assistant", content: [{ type: "toolCall", id: `c${name}`, name: "bash", arguments: { command: "npm test" } }] }],
+    });
+    entries.push({
+      sourceEntry: { id: `t${name}` },
+      messages: [{ role: "toolResult", toolCallId: `c${name}`, content: [{ type: "text", text: fillerLines(lines) }] }],
+    });
+  }
+  return { context: { contextEntries: entries } };
+}
+
+test("mid-run turn_end cuts once with a mid-turn card; the next step is inside the gap (1.1.20)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const { turnEnd, ctx } = makeExtension();
+  (ctx as any).getContextUsage = () => ({ tokens: 60000 });
+  const result = await turnEnd({ ...projectedMidTurn(), turnIndex: 0, toolResults: [{}] }, ctx);
+  assert.ok(result?.entries?.length > 0);
+  const cardEntry = result.entries.find((e: any) => e.replacement);
+  assert.ok(cardEntry);
+  assert.equal(cardEntry.targetId, "aB");
+  assert.ok(cardEntry.replacement.content[0].text.includes("工具证据按原顺序记录"));
+  // The attempt consumed the step gap: step 2 may not try again.
+  const next = await turnEnd({ ...projectedMidTurn(), turnIndex: 1, toolResults: [{}] }, ctx);
+  assert.equal(next, undefined);
+});
+
+test("SPINE_MID_TURN=0 leaves mid-run turn_ends untouched (1.1.20)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  process.env.SPINE_MID_TURN = "0";
+  try {
+    const { turnEnd, ctx } = makeExtension();
+    (ctx as any).getContextUsage = () => ({ tokens: 60000 });
+    assert.equal(await turnEnd({ ...projectedMidTurn(), turnIndex: 0, toolResults: [{}] }, ctx), undefined);
+  } finally {
+    delete process.env.SPINE_MID_TURN;
+  }
+});
+
+test("mid-turn cost gate refuses a cut under the gain floor (1.1.20)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const { turnEnd, ctx } = makeExtension();
+  (ctx as any).getContextUsage = () => ({ tokens: 60000 });
+  // The small projected() rounds save far less than MID_TURN_MIN_GAIN.
+  const result = await turnEnd({ ...projected(null), turnIndex: 0, toolResults: [{}] }, ctx);
+  assert.equal(result, undefined);
+});
+
 test("SPINE_CARD_USAGE=1 adds the post-cut snapshot line to the card (1.1.18 #89)", async (t) => {
   if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
   process.env.SPINE_CARD_USAGE = "1";

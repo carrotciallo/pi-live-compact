@@ -53,6 +53,12 @@
 // the long-read chunk preempts only on greater net savings
 // (PORTING.md #54). Upstream's forceLongRead context flag and its
 // decision-log diagnostics have no Pi counterpart and stay unported.
+// 1.1.20 adds mid-turn selection (PORTING.md #56): at a step boundary
+// inside a run, the reservation keeps the newest rounds including
+// long reads, the newest round must end exactly at the visible tail,
+// and window planning stops after the first window — a pre-step commit
+// takes one span only. The mid-turn cost gate lives below
+// (midTurnSkipReason); the per-run budget lives in the handler.
 
 import {
   buildCard,
@@ -96,6 +102,7 @@ export interface CallInfo {
   id: string;
   name: string;
   command: string;
+  filePath?: string;
 }
 
 export interface SpanEntry {
@@ -150,7 +157,7 @@ function itemType(entry: SpanEntry): CutItemType {
   return "other";
 }
 
-function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>): CardSpan {
+function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>, midTurn = false): CardSpan {
   return {
     role: entry.role,
     text: entry.text,
@@ -162,6 +169,12 @@ function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>): CardSpan 
     backgroundStart: entry.backgroundStart,
     seq: entry.seq,
     callSeq: entry.toolResultFor ? callSeqOf.get(entry.toolResultFor) : undefined,
+    // 1.1.20: the structured file target is only projected for mid-turn
+    // cards, and only when the call's own entry is known (upstream gates
+    // on callSeqs.has(toolCallId) the same way).
+    filePath: midTurn && entry.toolResultFor && callSeqOf.has(entry.toolResultFor)
+      ? entry.call?.filePath
+      : undefined,
   };
 }
 
@@ -169,6 +182,44 @@ export interface SelectOptions {
   engine?: Engine;
   totalTokens?: number;
   drain?: boolean;
+  midTurn?: boolean;
+}
+
+// 1.1.20 mid-turn budget constants (upstream index.js). The handler
+// owns the per-run budget state; selection and the cost gate are here.
+export const MID_TURN_WINDOW = 48;
+export const MID_TURN_STEP_GAP = 4;
+export const MID_TURN_MIN_GAIN = 8000;
+export const MID_TURN_MAX_CUTS = 6;
+export const MID_TURN_REWRITE_LIMIT = 96000;
+export const MID_TURN_PREFIX_FLOOR = 16000;
+export const MID_TURN_REPEAT_GAIN = 20000;
+
+// A single mid-turn cut is charged the full suffix after the retained
+// prefix (the same basis as the drain stats). Returns the skip reason,
+// or null when the cut may proceed. Hard gain/rewrite limits hold even
+// at high pressure; the prefix and repeat guards relax first.
+export function midTurnSkipReason(
+  chunk: { tokens: number; prefix: number },
+  total: number,
+  framed: number,
+  spent: number,
+): string | null {
+  const saved = chunk.tokens - framed;
+  const rewrite = Math.max(0, total - saved - chunk.prefix);
+  if (![total, chunk.tokens, chunk.prefix, framed, spent, saved, rewrite].every(Number.isFinite) ||
+      framed < 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
+  if (saved < MID_TURN_MIN_GAIN) return "low-gain";
+  if (rewrite > saved) return "rewrite-cost";
+  if (spent + rewrite > MID_TURN_REWRITE_LIMIT) return "rewrite-budget";
+  // Avoid replacing most of a warm prompt to make a marginal cut. As
+  // pressure rises, relax the prefix guard first, then the extra gain
+  // for repeat cuts.
+  if (total < URGENT_TOKENS + MID_TURN_PREFIX_FLOOR &&
+      (chunk.prefix < MID_TURN_PREFIX_FLOOR || chunk.prefix * 2 < rewrite * 3)) return "cache-prefix";
+  if (spent > 0 && total < URGENT_TOKENS + 2 * MID_TURN_PREFIX_FLOOR &&
+      saved < MID_TURN_REPEAT_GAIN) return "repeat-gain";
+  return null;
 }
 
 export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}): Chunk | null {
@@ -244,8 +295,21 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     });
   }
   const floorVisible = visible.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
-  const rounds = keptToolRounds(visible, KEEP_ROUNDS, floorVisible);
-  const newestLong = [...finishedToolRounds(visible)].reverse().find((round) => roundHasLongRead(visible, round));
+  const toolRounds = finishedToolRounds(visible);
+  // 1.1.20 mid-turn: a request in the same run has not seen the newest
+  // tool results yet, so long reads stay in the protected tail (unlike
+  // the turn-end policy), and the newest round must end exactly at the
+  // visible tail — a trailing user entry or an unfinished pair waits
+  // for the turn-end pass instead.
+  const rounds = opts.midTurn === true
+    ? toolRounds.filter((round) => round.start > floorVisible).slice(-KEEP_ROUNDS)
+    : keptToolRounds(visible, KEEP_ROUNDS, floorVisible);
+  if (opts.midTurn === true && (rounds.length === 0 || rounds[rounds.length - 1].end !== visible.length - 1)) {
+    return null;
+  }
+  const newestLong = opts.midTurn === true
+    ? null
+    : [...toolRounds].reverse().find((round) => roundHasLongRead(visible, round));
   const span = rounds.length ? { start: rounds[0].start, end: rounds[rounds.length - 1].end } : null;
   const cutEnd = span ? reservedCutEnd(visible[span.start].index, first) : null;
   if (span && cutEnd === null) return null;
@@ -303,7 +367,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   const spanText = (a: number, b: number) => entries.slice(a, b + 1).map((e) => e.text).join("\n");
   const liveText = (a: number, b: number) =>
     entries.filter((_, i) => i < a || i > b).map((e) => e.text).join("\n");
-  const spanObjs = (a: number, b: number) => entries.slice(a, b + 1).map((e) => toCardSpan(e, callSeqOf));
+  const spanObjs = (a: number, b: number) => entries.slice(a, b + 1).map((e) => toCardSpan(e, callSeqOf, opts.midTurn === true));
   const sumTokens = (a: number, b: number) => {
     let total = 0;
     for (let i = a; i <= b; i += 1) total += entries[i].tokens;
@@ -474,7 +538,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     const boundaryFloor = items.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
     const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first);
     const buildCardFor = (spanStart: number): Card =>
-      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd));
+      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd), { midTurn: opts.midTurn === true });
     let start = picked.start;
     let card = buildCardFor(start);
     if (card.ok === true) {
@@ -612,7 +676,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (entries[idx].role === "user") continue;
       if (!balancedBeforeAt[idx]) continue;
       if (!pointerSpanAllowed(items, idx, wEnd, engine)) continue;
-      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd));
+      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd), { midTurn: opts.midTurn === true });
       if (trimmedCard.ok !== true) continue;
       const prefix = prefixOf(idx);
       if (!cardSavesEnough(trimmedCard.text, runningTokens, prefix, true)) continue;
@@ -641,7 +705,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (runningTokens > CHUNK_MAX) break;
       if (items[idx].balancedAfter === false) continue;
       if (!pointerSpanAllowed(items, wStart, idx, engine)) break;
-      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx));
+      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx), { midTurn: opts.midTurn === true });
       if (packedCard.ok !== true) break;
       if (!cardSavesEnough(packedCard.text, runningTokens, entry.chunk.prefix, true)) continue;
       const packedSaved = netSavedOf(runningTokens, packedCard.text);
@@ -702,7 +766,10 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
           }
           minSearchStart = Math.max(minSearchStart, phaseUserFloor + 1);
         }
-        const needsMoreDrain = draining &&
+        // 1.1.20: a mid-turn commit takes one span only. Planning a
+        // multi-cut drain here would pick an older span and invalidate
+        // the newer cached suffix.
+        const needsMoreDrain = opts.midTurn !== true && draining &&
           typeof cutOptions.totalTokens === "number" &&
           cutOptions.totalTokens - accumulatedSaved > KEEP_ROUND_TOKENS;
         if (!needsMoreDrain) {

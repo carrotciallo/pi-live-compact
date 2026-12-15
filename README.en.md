@@ -8,7 +8,7 @@ not after the window has filled up.
 This is a faithful port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.1.19, and the host-mechanism differences are
+card algorithm match upstream 1.1.20, and the host-mechanism differences are
 listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
@@ -21,7 +21,7 @@ extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.1.19 (synced with upstream):
+Semantics at 1.1.20 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -113,6 +113,18 @@ Semantics at 1.1.19 (synced with upstream):
   post-cut estimate line after `Matched lines:` (a "context snapshot"
   line with used / window tokens and a percentage); off by default,
   and the line drops itself if it would bust the card budget.
+- **Mid-turn cuts** (1.1.20, on by default): once a long turn passes
+  48,000 tokens, one cut may land between a completed tool step and
+  the next model request (Pi's per-step turn_end is exactly that
+  point) instead of waiting for the turn to end. Mid-turn cuts are
+  more conservative — long reads stay reserved, only one span is
+  taken, the net saving must be at least 8,000 and cover the
+  estimated cache rewrite, attempts are spaced 4 steps apart, a turn
+  allows at most 6 cuts within 48 steps with cumulative rewrite
+  capped at 96,000, and low totals get extra cache-prefix
+  protection. Mid-turn cards fold paired tool evidence into seq
+  pairs and label file operations with their relative path. Set
+  `SPINE_MID_TURN=0` to keep only the turn-end maintenance.
 - **The card coverage gate**: hard lines are attributed per source — hard
   facts from user messages and from tool results (obligation keywords, plan
   labels, deployment regions) must be retained under their own source id,
@@ -197,6 +209,7 @@ Same names and meanings as upstream:
 | `SPINE_ENGINE` | resolved from endpoint | Force the mode: `local` or `cloud` |
 | `SPINE_STAND_DOWN` | unset (off) | When set to `1`, stand down completely: no cuts, no cards (for when another compressor owns the session) |
 | `SPINE_CARD_USAGE` | unset (off) | When set to `1`, cards gain one static post-cut usage snapshot line |
+| `SPINE_MID_TURN` | unset (on) | Set to `0` to disable mid-turn cuts and keep only turn-end maintenance |
 | `SPINE_COOLDOWN_MS` | `0` (off) | Cooldown window (ms) after an official compaction; the identity rule (one skipped pass per new official card) is always on, this only adds a time-based backstop |
 | `SPINE_POINTER_TOKENS` | `32000` | A single tool result above this is pointerised, not excerpted |
 | `SPINE_CHUNK_MIN` | `1000` | Minimum gain (non-user tokens) for one cut |
