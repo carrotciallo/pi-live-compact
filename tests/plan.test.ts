@@ -796,6 +796,41 @@ test("scientific selection nouns are not decisions; action contexts still are (1
   assert.equal(unresolvedAssistantDecision("请在选择框中选择"), true);
 });
 
+test("descriptive selection prose and causal 决定 clauses are not decisions (1.1.21 #91)", () => {
+  for (const text of [
+    "本段只讨论正选择信号。",
+    "该指标与正选择相关。",
+    "下文对比了正选择与多样选择。",
+    "本节介绍选择偏差的定义。",
+    "这个因素决定了数值范围。",
+    "本节讨论多样选择与正选择。",
+    "这项结果与多样选择相关。",
+    "文中介绍了选择偏差的定义。",
+    "未检测到正选择信号。",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), false, text);
+  }
+});
+
+test("a noun never hides a genuine decision on the same line (1.1.21 #91)", () => {
+  for (const text of [
+    "本段只讨论正选择信号。我们选择 SQLite。",
+    "本节介绍选择偏差的定义。改用另一套配置。",
+    "下文对比了正选择与多样选择。我们决定使用旧版本。",
+    "我们决定了数值范围。",
+    "这个因素决定了数值范围。我们决定了采用新方案。",
+    "这个因素决定了数值范围。我们决定保留。",
+    "该指标与正选择相关。请先采用方案 B。",
+    "我们正选择相关文件。",
+    "请正选择相关配置。",
+    "正在选择偏差较小的模型。",
+    "请在评估后选择偏差最小的版本。",
+    "本节介绍选择偏差的定义。We decided to keep SQLite.",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), true, text);
+  }
+});
+
 test("mid-turn card folds paired tool evidence with seq pointers and file targets (1.1.20)", () => {
   const spans: CardSpan[] = ["write", "edit", "read", "bash"].map((name, i) => ({
     role: "tool",
