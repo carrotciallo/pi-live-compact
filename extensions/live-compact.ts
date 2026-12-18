@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.21
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.22
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -74,6 +74,13 @@
 // turn_end keeps the full maintenance below. SPINE_MID_TURN=0 turns
 // the mid-turn pass off. The same release reworks the 选择 noun test
 // per occurrence (scientific 正选择/多样选择 are nouns, PORTING.md #57).
+// 1.1.22 narrows the decision veto further (descriptive selection phrases
+// and Markdown-emphasised prose are nouns; an action question with 还是
+// stays a decision, PORTING.md #61), makes a zero mid-turn card estimate
+// invalid instead of passable, and tightens mid-turn file labels: only a
+// verified paired call's target, made relative to the session cwd, is
+// printed. Its shadow-recovery retry and per-cut trigger logging are
+// host-side (PORTING.md #61).
 //
 // No model is called for the cuts themselves, exactly like the original's
 // spine cuts. When the card gate refuses (prose-heavy span), nothing is cut
@@ -151,6 +158,7 @@ interface PiModel {
 
 interface PiContext {
   getContextUsage?: () => { tokens?: number; contextWindow?: number } | undefined;
+  cwd?: string;
   model?: PiModel;
   modelRegistry?: { getAll?: () => PiModel[] };
   sessionManager?: { getSessionFile?: () => string | undefined };
@@ -245,7 +253,7 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
     for (const block of content) {
       if (block?.type === "toolCall" && typeof block.id === "string") {
         toolCalls.push(block.id);
-        if (!callIndex.has(block.id)) {
+        {
           const name = typeof block.name === "string" ? block.name : "";
           // 1.1.20: the structured file target of a call, projected
           // onto mid-turn cards only (select.ts gates it). Pi's file
@@ -258,11 +266,15 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
             else if (typeof record.filePath === "string") filePath = record.filePath;
             else if (typeof record.file_path === "string") filePath = record.file_path;
           }
+          // 1.1.22: a reused id replaces the index entry — a result must
+          // pair with its own call (the entry pushed earlier keeps the
+          // previous CallInfo object), never the first call's target.
           callIndex.set(block.id, {
             id: block.id,
             name,
             command: callCommand(name, block.arguments),
             filePath,
+            seq: entries.length,
           });
         }
       }
@@ -429,6 +441,9 @@ export default function liveCompact(pi: PiExtensionAPI) {
         });
       if (recallItems.length > 0) cardText += `\n${recallHint(recallItems)}`;
       const cardTokens = estimateTokens(cardText);
+      // 1.1.22 (#19): with no valid base cost the cut cannot be shown to
+      // shrink its span — keep the original instead of passing the gate.
+      if (!Number.isFinite(cardTokens) || cardTokens <= 0) return null;
       if (cardTokens >= chunk.tokens) return null;
       // The snapshot line is dropped again if it would bust the
       // card-size budget or the drain minimum-saved guard; pointer
@@ -484,7 +499,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
       budget.charges = charges;
       budget.nextStep = step + MID_TURN_STEP_GAP;
       const { engine } = engineFor(ctx);
-      const chunk = selectNewestChunk(work, { engine, totalTokens: hostTotal, drain: true, midTurn: true });
+      const chunk = selectNewestChunk(work, { engine, totalTokens: hostTotal, drain: true, midTurn: true, cwd: typeof ctx?.cwd === "string" ? ctx.cwd : undefined });
       if (!chunk) return;
       const assembled = assembleCard(work, chunk, hostTotal, true);
       if (!assembled) return;

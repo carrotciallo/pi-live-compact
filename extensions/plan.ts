@@ -175,6 +175,23 @@ function isSelectionNoun(before: string, after: string): boolean {
     /^(?:$|[，。；、：,.!?！？）”」】]|[和或](?:正|多样)选择|均|有关|信号|压力|证据|作用)/u.test(after);
 }
 
+// 1.1.22 (#91): descriptive selection phrases that isSelectionNoun does not
+// cover — component selection unrelated to the error, negated or hibernation
+// positive selection, a results table. A descriptive noun needs evidence on
+// both sides; a second verb on the same line is still checked separately.
+function isDescriptiveSelection(before: string, after: string): boolean {
+  const end = /^(?:\*\*)?(?:$|[，。；、：,.!?！？）”」】])/u;
+  if (/与构件$/u.test(before) && /^无关/u.test(after)) return true;
+  if (/不是构件$/u.test(before) && /^错了/u.test(after)) return true;
+  if (!/(?:正|多样)$/.test(before)) return false;
+  if (/(?:并非|显著|无)正$/u.test(before) && end.test(after.replace(/^信号/u, ""))) return true;
+  if (/阵发性多样$/u.test(before) && end.test(after)) return true;
+  if (/冬眠正$/u.test(before) && /^位点/u.test(after) && end.test(after.slice(2))) return true;
+  if (/的正$/u.test(before) && /^结论(?:还|尚|已)/u.test(after)) return true;
+  if (/(?:列出|→\s*出)正$/u.test(before) && /^表/u.test(after) && end.test(after.slice(1))) return true;
+  return false;
+}
+
 export function unresolvedAssistantDecision(line: string): boolean {
   const text = String(line || "");
   if (/方案\s*[A-Za-z0-9]/.test(text)) return true;
@@ -190,12 +207,18 @@ export function unresolvedAssistantDecision(line: string): boolean {
         !/(?:^|[。！？；])\s*(?:这个|该|这些|上述)?(?:因素|参数|变量|条件|系数)$/u.test(before) ||
         !/^了(?:数值|取值|变化|适用)范围(?:$|[，。；,.!?！？])/u.test(after)) return true;
   }
+  // 1.1.22: a follow-up question may be on a separate line from the noun.
+  // Require an explicit action or a choice, not just a question with 还是.
+  if (text.includes("还是") && /[？?]/.test(text)) {
+    if (/(?:继续|保留|撤回|暂停|停止|取消|执行|等待|重试|跳过)\s*[，,、]?\s*还是/u.test(text)) return true;
+    if (text.includes("选择") && /(?:[，,、]\s*还是|(?:是|要|先|选|继续|保留)[^。！？?]{1,48}还是)/u.test(text)) return true;
+  }
   for (const match of text.matchAll(/选择/g)) {
     const index = match.index;
     // Bound the context even for very long tool-adjacent assistant lines.
     const before = text.slice(Math.max(0, index - 24), index);
     const after = text.slice(index + 2, index + 18);
-    if (!isSelectionNoun(before, after)) return true;
+    if (!isSelectionNoun(before, after) && !isDescriptiveSelection(before, after)) return true;
   }
   return /\b(?:pinned\s+to|decid(?:e|ed|es)|adopt(?:ed|s)?|selected|choose|chosen|will\s+use|must\s+use)\b/i.test(text);
 }
@@ -1159,10 +1182,29 @@ export function toolExcerpt(spans: CardSpan[], backupId = ""): ToolExcerpt {
 
 // Only project a short, plain relative target from a structured file call.
 // Never paste free-form arguments, edit bodies or absolute paths into a card.
-function midTurnTarget(span: CardSpan): string {
-  const path = span.filePath;
+function midTurnTarget(span: CardSpan, cwd?: string): string {
+  let path = span.filePath;
   if (!/^(read|write|edit|read_file|write_file|edit_file)$/.test(span.name || "") ||
-      typeof path !== "string" || path.length > 80 ||
+      typeof path !== "string") return "";
+  // 1.1.22: strip only a literal, component-bounded session directory.
+  // Never resolve traversal, infer a basename or fall back to the plugin
+  // process directory. (Pi mapping: cwd is the extension context's session
+  // working directory; absent, absolute paths simply stay unlabelled.)
+  if (typeof cwd === "string" && cwd && path.startsWith(cwd)) {
+    const windows = /^[a-z]:\\/i.test(cwd);
+    const sep = windows ? "\\" : "/";
+    if ((windows || cwd.startsWith("/")) && path[cwd.length] === sep) {
+      const root = cwd.slice(windows ? 3 : 1);
+      if (/[\x00-\x1f\x7f]/.test(cwd) || root.includes(windows ? "/" : "\\") ||
+          root.split(sep).some((part) => !part || part === "." || part === "..")) return "";
+      path = path.slice(cwd.length + 1);
+      if (windows) {
+        if (path.includes("/")) return "";
+        path = path.replaceAll("\\", "/");
+      }
+    }
+  }
+  if (path.length > 80 ||
       !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*(?:\/[\p{L}\p{N}_-][\p{L}\p{N}_.-]*)*$/u.test(path) ||
       /(?:^|[\/._-])(?:credentials?|secrets?|passwords?|tokens?|id_rsa|id_ed25519|key|pem|p12|pfx|env)(?:[\/._-]|$)/i.test(path)) return "";
   return path;
@@ -1170,7 +1212,7 @@ function midTurnTarget(span: CardSpan): string {
 
 // Keep the original evidence admission check and a separate pointer for
 // background, unknown or incomplete calls. Only fold a fully paired result.
-function midTurnEvidence(claims: CardSpan[], ids: Set<string>): { evidence: string[]; pointers: string[] } {
+function midTurnEvidence(claims: CardSpan[], ids: Set<string>, cwd?: string): { evidence: string[]; pointers: string[] } {
   const evidence: string[] = [];
   const remaining: CardSpan[] = [];
   for (const span of claims) {
@@ -1179,7 +1221,7 @@ function midTurnEvidence(claims: CardSpan[], ids: Set<string>): { evidence: stri
     const seq = span.seq;
     const paired = Number.isSafeInteger(callSeq) && Number.isSafeInteger(seq) &&
       (callSeq as number) >= 0 && (callSeq as number) < (seq as number);
-    const target = paired ? midTurnTarget(span) : "";
+    const target = paired ? midTurnTarget(span, cwd) : "";
     const location = paired
       ? `${target ? ` ${JSON.stringify(target)}` : ""} (seq ${callSeq} -> result ${seq})`
       : "";
@@ -1245,7 +1287,7 @@ export interface Card {
   text: string;
 }
 
-export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | null = null, extras?: { midTurn?: boolean }): Card {
+export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | null = null, extras?: { midTurn?: boolean; cwd?: string }): Card {
   const originals: CardSpan[] = (spans?.length ? spans : [{ role: "other", text: spanText }])
     .filter((source) => source.inCut !== false)
     .map((source, id) => ({ ...source, id, role: sourceRole(source.role), text: String(source.text || "") }));
@@ -1354,7 +1396,7 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
   const missing = coverage.missing.map((item) => item.text);
   const ids = knownIds(claims);
   const { evidence, pointers } = extras?.midTurn
-    ? midTurnEvidence(claims, ids)
+    ? midTurnEvidence(claims, ids, extras.cwd)
     : { evidence: admitEvidence(evidenceLines(claims), ids), pointers: pointerLines(claims) };
   const jobs = jobCardLines(
     claims

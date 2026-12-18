@@ -831,6 +831,86 @@ test("a noun never hides a genuine decision on the same line (1.1.21 #91)", () =
   }
 });
 
+test("descriptive selection phrases are not assistant decisions (1.1.22 #91)", () => {
+  for (const text of [
+    "这并非正选择信号。文中提到“显著正选择”，仍需核对。",
+    "记录了阵发性多样选择，含义见附表。",
+    "标题中提及「冬眠正选择位点」。",
+    "当前无正选择。", "**当前无正选择**。",
+    "笔记中的正选择结论还需核实。",
+    "附录列出正选择表。",
+    "误差与构件选择无关。",
+    "原因不是构件选择错了。",
+    "这还是在讨论正选择信号？",
+    "这是记录还是注释？",
+    "这还是旧的术语吗？",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), false, text);
+  }
+});
+
+test("a descriptive noun never hides an action on the same line (1.1.22 #91)", () => {
+  const nouns = [
+    "这并非正选择信号。文中提到“显著正选择”，仍需核对。",
+    "记录了阵发性多样选择，含义见附表。",
+    "标题中提及「冬眠正选择位点」。",
+    "当前无正选择。", "**当前无正选择**。",
+    "笔记中的正选择结论还需核实。",
+    "附录列出正选择表。",
+    "误差与构件选择无关。",
+    "原因不是构件选择错了。",
+  ];
+  for (const noun of nouns) {
+    for (const action of ["我们选择乙。", "请决定是否继续。", "改用原配置。", "We decided to stop.", "现在继续，还是等确认？"]) {
+      assert.equal(unresolvedAssistantDecision(noun + action), true, noun + action);
+      assert.equal(unresolvedAssistantDecision(action + noun), true, action + noun);
+    }
+  }
+  // An action question on its own line stays a decision (1.1.22).
+  for (const question of ["要继续，还是等我确认？", "保留还是撤回?", "现在继续还是暂停？"]) {
+    assert.equal(unresolvedAssistantDecision(question), true, question);
+    assert.equal(unresolvedAssistantDecision("本节讨论正选择信号。\n" + question), true, question);
+  }
+  // A technical phrase alone cannot authorise dropping an action (1.1.22).
+  for (const text of [
+    "请出正选择表作为默认视图。", "我正选择结论。", "请正选择位点作为输入。", "改用构件选择器。",
+    "我们正选择表格。", "我正选择信号。", "正在选择位点。", "你来决定是否复用。",
+    "我们选择构件。", "请先选择结论再继续。", "没有正选择，是否改用另一条路径？",
+    "本段只讨论正选择信号。现在继续，还是等确认？",
+    "现在继续，还是等确认？本节介绍选择偏差的定义。",
+    "这个数据不支持正选择。要保留还是撤回？",
+    "请在下列两项中选择。", "你是要出正选择结论，还是先等确认？",
+  ]) {
+    assert.equal(unresolvedAssistantDecision(text), true, text);
+  }
+});
+
+test("mid-turn file labels strip only the session cwd, fail closed otherwise (1.1.22)", () => {
+  const tool: CardSpan = { role: "tool", name: "edit", command: "edit", callSeq: 3, seq: 4, turn: 2, text: "OK", toolCallId: "edit-1" };
+  const card = (cwd: string | undefined, filePath: string, fields: Partial<CardSpan> = {}) =>
+    buildCard("", "", [{ ...tool, filePath, ...fields }], { midTurn: true, cwd }).text;
+  const cwd = "/tmp/team/project";
+  assert.ok(card(cwd, cwd + "/src/a.ts").includes('"src/a.ts"'));
+  assert.ok(card(cwd, cwd + "/test/a.ts").includes('"test/a.ts"'));
+  for (const path of [cwd + "-old/src/b.ts", cwd + "/../other/c.ts", cwd + "/config/credentials.json"]) {
+    assert.ok(!card(cwd, path).includes("b.ts") && !card(cwd, path).includes("c.ts") && !card(cwd, path).includes("credentials"), path);
+  }
+  const win = "C:\\Users\\test\\Project";
+  assert.equal(card(win, win + "\\src\\组件.tsx"), card(undefined, "src/组件.tsx"));
+  for (const [badCwd, path] of [
+    [undefined, "/work/a.ts"], ["/", "/work/a.ts"], ["C:\\", "C:\\work\\a.ts"],
+    ["//server/share", "//server/share/a.ts"], ["\\\\server\\share", "\\\\server\\share\\a.ts"],
+    ["/work/../ext", "/work/../ext/a.ts"], ["/work", "/work//src/a.ts"], ["/work", "/work/./a.ts"],
+    ["/work", "/work/private.key"], ["/work", "/work/.env"], ["/work", "/work/" + "a".repeat(81)],
+    ["/work", "/work/a\nb.ts"], ["/work", "/work/src\\a.ts"], [win, win + "\\..\\a.ts"],
+    [win, win + "\\src/a.ts"], [win, win + "\\src\\token.json"], [win, win + "\\file:meta"],
+  ] as [string | undefined, string][]) {
+    assert.equal(card(badCwd, path), card(undefined, ""), path);
+  }
+  assert.ok(!card("/work", "/work/a.ts", { callSeq: undefined }).includes("a.ts"));
+  assert.ok(!card("/work", "/work/a.ts", { name: "bash" }).includes("a.ts"));
+});
+
 test("mid-turn card folds paired tool evidence with seq pointers and file targets (1.1.20)", () => {
   const spans: CardSpan[] = ["write", "edit", "read", "bash"].map((name, i) => ({
     role: "tool",

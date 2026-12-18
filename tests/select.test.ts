@@ -543,6 +543,8 @@ test("midTurnSkipReason gates gain, rewrite, prefix and repeat cuts (1.1.20)", (
   assert.equal(midTurnSkipReason({ tokens: 18000, prefix: 30000 }, 60000, 1000, 5000), "repeat-gain");
   // prefix + tokens beyond the total is not a usable estimate.
   assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 40000, 1000, 0), "invalid-estimate");
+  // 1.1.22: a zero framed estimate is invalid too, not a free pass.
+  assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 70000, 0, 0), "invalid-estimate");
   // A clean pass: saved 29000, rewrite 21000, no guards tripped.
   assert.equal(midTurnSkipReason({ tokens: 30000, prefix: 20000 }, 70000, 1000, 0), null);
 });

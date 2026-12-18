@@ -103,6 +103,9 @@ export interface CallInfo {
   name: string;
   command: string;
   filePath?: string;
+  // Seq of the entry carrying this call (1.1.22: a reused tool-call id
+  // must pair a result with its own call, not the first occurrence).
+  seq?: number;
 }
 
 export interface SpanEntry {
@@ -168,11 +171,17 @@ function toCardSpan(entry: SpanEntry, callSeqOf: Map<string, number>, midTurn = 
     turn: entry.turn ?? null,
     backgroundStart: entry.backgroundStart,
     seq: entry.seq,
-    callSeq: entry.toolResultFor ? callSeqOf.get(entry.toolResultFor) : undefined,
+    // 1.1.22: the paired call's own seq wins over the id map (which keeps
+    // the first occurrence of a reused id).
+    callSeq: entry.toolResultFor
+      ? (entry.call?.seq ?? callSeqOf.get(entry.toolResultFor))
+      : undefined,
     // 1.1.20: the structured file target is only projected for mid-turn
     // cards, and only when the call's own entry is known (upstream gates
-    // on callSeqs.has(toolCallId) the same way).
-    filePath: midTurn && entry.toolResultFor && callSeqOf.has(entry.toolResultFor)
+    // on callSeqs.has(toolCallId) the same way). 1.1.22: entry.call is the
+    // result's own paired call (the handler replaces the index entry on
+    // id reuse), so its filePath is never another call's target.
+    filePath: midTurn && entry.toolResultFor && (entry.call?.seq !== undefined || callSeqOf.has(entry.toolResultFor))
       ? entry.call?.filePath
       : undefined,
   };
@@ -183,6 +192,9 @@ export interface SelectOptions {
   totalTokens?: number;
   drain?: boolean;
   midTurn?: boolean;
+  // Session working directory for mid-turn file labels (1.1.22); only
+  // forwarded to buildCard on mid-turn passes.
+  cwd?: string;
 }
 
 // 1.1.20 mid-turn budget constants (upstream index.js). The handler
@@ -208,7 +220,7 @@ export function midTurnSkipReason(
   const saved = chunk.tokens - framed;
   const rewrite = Math.max(0, total - saved - chunk.prefix);
   if (![total, chunk.tokens, chunk.prefix, framed, spent, saved, rewrite].every(Number.isFinite) ||
-      framed < 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
+      framed <= 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
   if (saved < MID_TURN_MIN_GAIN) return "low-gain";
   if (rewrite > saved) return "rewrite-cost";
   if (spent + rewrite > MID_TURN_REWRITE_LIMIT) return "rewrite-budget";
@@ -538,7 +550,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     const boundaryFloor = items.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
     const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first);
     const buildCardFor = (spanStart: number): Card =>
-      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd), { midTurn: opts.midTurn === true });
+      buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
     let start = picked.start;
     let card = buildCardFor(start);
     if (card.ok === true) {
@@ -676,7 +688,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (entries[idx].role === "user") continue;
       if (!balancedBeforeAt[idx]) continue;
       if (!pointerSpanAllowed(items, idx, wEnd, engine)) continue;
-      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd), { midTurn: opts.midTurn === true });
+      const trimmedCard = buildCard(spanText(idx, wEnd), liveText(idx, wEnd), spanObjs(idx, wEnd), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
       if (trimmedCard.ok !== true) continue;
       const prefix = prefixOf(idx);
       if (!cardSavesEnough(trimmedCard.text, runningTokens, prefix, true)) continue;
@@ -705,7 +717,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (runningTokens > CHUNK_MAX) break;
       if (items[idx].balancedAfter === false) continue;
       if (!pointerSpanAllowed(items, wStart, idx, engine)) break;
-      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx), { midTurn: opts.midTurn === true });
+      const packedCard = buildCard(spanText(wStart, idx), liveText(wStart, idx), spanObjs(wStart, idx), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
       if (packedCard.ok !== true) break;
       if (!cardSavesEnough(packedCard.text, runningTokens, entry.chunk.prefix, true)) continue;
       const packedSaved = netSavedOf(runningTokens, packedCard.text);

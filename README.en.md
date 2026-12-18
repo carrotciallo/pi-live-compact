@@ -8,7 +8,7 @@ not after the window has filled up.
 This is a faithful port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.1.21, and the host-mechanism differences are
+card algorithm match upstream 1.1.22, and the host-mechanism differences are
 listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
@@ -21,7 +21,7 @@ extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.1.21 (synced with upstream):
+Semantics at 1.1.22 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -125,6 +125,17 @@ Semantics at 1.1.21 (synced with upstream):
   protection. Mid-turn cards fold paired tool evidence into seq
   pairs and label file operations with their relative path. Set
   `SPINE_MID_TURN=0` to keep only the turn-end maintenance.
+- **Narrower decision vetoes and tighter mid-turn labels** (1.1.22, #91):
+  descriptive research phrases (negated or hibernation positive
+  selection, episodic diversifying selection, component selection
+  unrelated to an error, including Markdown-emphasised forms) no
+  longer block a cut as unresolved decisions, while a genuine action
+  on the same line — or a follow-up question such as "continue, or
+  wait for confirmation?" — stays protected. Mid-turn file labels
+  only come from a verified paired call and only as a path relative
+  to the session working directory; traversal and sensitive file
+  names are never labelled. A zero mid-turn card estimate counts as
+  an invalid estimate and no cut lands.
 - **The card coverage gate**: hard lines are attributed per source — hard
   facts from user messages and from tool results (obligation keywords, plan
   labels, deployment regions) must be retained under their own source id,
