@@ -8,7 +8,7 @@ not after the window has filled up.
 This is a faithful port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.1.22, and the host-mechanism differences are
+card algorithm match upstream 1.1.23, and the host-mechanism differences are
 listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
@@ -21,7 +21,7 @@ extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.1.22 (synced with upstream):
+Semantics at 1.1.23 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -136,6 +136,18 @@ Semantics at 1.1.22 (synced with upstream):
   to the session working directory; traversal and sensitive file
   names are never labelled. A zero mid-turn card estimate counts as
   an invalid estimate and no cut lands.
+- **Mid-turn todo protection and the system floor** (1.1.23): a
+  mid-turn cut no longer removes the newest successful open todo
+  list — a `todo_write` result only reports counts, so cutting its
+  call would revive an older or empty plan. When the span covers
+  it, the cut shrinks inside its original window instead, keeping
+  the whole tool batch that carries the todo call and cutting a
+  side before or after it; a split cut at low totals must also
+  leave one framed card of margin over the rewrite estimate or it
+  is deferred. Turn-end policy is unchanged. The system floor now
+  sits after the last system message: dynamic system sections
+  appended mid-turn, and the whole prefix before them, are
+  protected.
 - **The card coverage gate**: hard lines are attributed per source — hard
   facts from user messages and from tool results (obligation keywords, plan
   labels, deployment regions) must be retained under their own source id,
@@ -238,7 +250,7 @@ below 48K, and spans above 650K are out of the small cuts' scope
 ## Tests
 
 ```sh
-npm test   # node --test, 113 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
+npm test   # node --test, 135 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
 ```
 
 ## License and origin

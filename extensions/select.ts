@@ -59,6 +59,13 @@
 // and window planning stops after the first window — a pre-step commit
 // takes one span only. The mid-turn cost gate lives below
 // (midTurnSkipReason); the per-run budget lives in the handler.
+// 1.1.23: a mid-turn cut protects the newest successful open todo list
+// — the span is shrunk inside its original window to keep the whole
+// todo batch (call and results) live, a split cut needs one framed
+// card of margin over the rewrite estimate on a warm prompt
+// (todo-rewrite-margin), and the system floor is the LAST system
+// entry, not the first: dynamic system sections appended mid-turn
+// and everything before them stay protected (PORTING.md #62).
 
 import {
   buildCard,
@@ -106,6 +113,10 @@ export interface CallInfo {
   // Seq of the entry carrying this call (1.1.22: a reused tool-call id
   // must pair a result with its own call, not the first occurrence).
   seq?: number;
+  // 1.1.23: the todo list carried by a todo_write call, when the call
+  // arguments carry one (object form, or a JSON string the handler
+  // already parsed). Only the mid-turn todo protection reads it.
+  todos?: unknown;
 }
 
 export interface SpanEntry {
@@ -118,6 +129,11 @@ export interface SpanEntry {
   isError?: boolean;
   turn?: number | null;
   call?: CallInfo | null;
+  // 1.1.23: every tool call carried by this (assistant) entry, in
+  // order. Upstream reads the message content directly; Pi projects
+  // calls onto the entry so selection can pair todo_write calls with
+  // their results on this surface.
+  calls?: CallInfo[];
   backgroundStart?: boolean;
   seq: number;
 }
@@ -133,6 +149,10 @@ export interface Chunk {
   // drain minimum-saved rule, the card-usage budget check) key on it.
   prefix: number;
   pointerOnly?: boolean;
+  // 1.1.23: this chunk is the shrunken side of a window that covered
+  // an open todo list (upstream's TODO_SPLIT mark). The mid-turn cost
+  // gate applies the extra warm-prompt margin to such chunks.
+  todoSplit?: boolean;
 }
 
 // 1.1.6: the legacy marker is only meaningful on a message entry and only
@@ -212,7 +232,7 @@ export const MID_TURN_REPEAT_GAIN = 20000;
 // or null when the cut may proceed. Hard gain/rewrite limits hold even
 // at high pressure; the prefix and repeat guards relax first.
 export function midTurnSkipReason(
-  chunk: { tokens: number; prefix: number },
+  chunk: { tokens: number; prefix: number; todoSplit?: boolean },
   total: number,
   framed: number,
   spent: number,
@@ -231,13 +251,77 @@ export function midTurnSkipReason(
       (chunk.prefix < MID_TURN_PREFIX_FLOOR || chunk.prefix * 2 < rewrite * 3)) return "cache-prefix";
   if (spent > 0 && total < URGENT_TOKENS + 2 * MID_TURN_PREFIX_FLOOR &&
       saved < MID_TURN_REPEAT_GAIN) return "repeat-gain";
+  // 1.1.23: a plan can divide a profitable window into two marginal
+  // pieces. On a warm prompt leave one framed card of headroom over
+  // the rewrite estimate. At pressure the ordinary hard budget applies.
+  if (chunk.todoSplit && total < URGENT_TOKENS + MID_TURN_PREFIX_FLOOR &&
+      saved - rewrite < framed) return "todo-rewrite-margin";
   return null;
+}
+
+// 1.1.23 (upstream visibleTodoUpdates): todo_write replaces the entire
+// plan and its result only reports counts, so the last successful open
+// plan must stay live in its original assistant role. Results are
+// matched on this surface in reverse order, never by a session-wide
+// (possibly reused) call id: scanning backwards, each result is paired
+// with the nearest preceding call of the same id and then discarded.
+// A successful update is open when its todos are not an array (shape
+// unknown, treated conservatively like upstream) or any item's status
+// is not "completed"; a cleared (empty) or fully completed list is
+// closed. Tracking stops after the newest update when it is open —
+// older updates cannot be exposed by keeping it — otherwise all
+// updates are returned, newest first.
+export interface TodoUpdate { index: number; open: boolean }
+export function visibleTodoUpdates(entries: SpanEntry[]): TodoUpdate[] {
+  const updates: TodoUpdate[] = [];
+  const results = new Map<string, boolean>();
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.role === "toolResult" && entry.toolResultFor) {
+      results.set(entry.toolResultFor, Boolean(entry.isError));
+    }
+    if (entry.role !== "assistant") continue;
+    let updated = false;
+    let open = false;
+    for (const call of entry.calls ?? []) {
+      if (!call.id) continue;
+      const failed = results.get(call.id);
+      results.delete(call.id);
+      if (call.name !== "todo_write" || failed !== false) continue;
+      const todos = call.todos;
+      if (!Array.isArray(todos) || todos.some((item) => (item as { status?: unknown } | null)?.status !== "completed")) open = true;
+      updated = true;
+    }
+    if (updated) {
+      updates.push({ index: i, open });
+      if (updates.length === 1 && open) break;
+    }
+  }
+  return updates;
+}
+
+// 1.1.23 (upstream protectedTodoIndex): the index of the todo update a
+// span [start, end] must not remove, or -1. The newest update inside
+// the span is protected when it is itself open, or when removing it
+// (a cleared/completed replacement) would expose an older open list
+// that starts before the span.
+export function protectedTodoIndex(updates: TodoUpdate[], start: number, end: number): number {
+  const latest = updates[0];
+  if (!latest || latest.index < start || latest.index > end) return -1;
+  if (latest.open || updates.find((update) => update.index < start)?.open) return latest.index;
+  return -1;
 }
 
 export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}): Chunk | null {
   if (entries.length === 0) return null;
   const engine: Engine = opts.engine ?? "cloud";
-  const first = entries[0].role === "system" ? 1 : 0;
+  // 1.1.23: dynamic prompt sections can append system entries in the
+  // middle of a turn. Preserve the entire admitted prefix — the floor
+  // is just past the LAST system entry, not the first entry.
+  let first = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i].role === "system") { first = i + 1; break; }
+  }
 
   // Precompute tool-call / tool-result pairing maps once in O(N).
   const callIndex = new Map<string, number>();
@@ -477,10 +561,15 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   interface EvalOptions {
     requireSizeCheck?: boolean;
     meta?: EvalMeta | null;
+    // 1.1.23: a caller-chosen left floor (the todo shrink passes the
+    // side's own start, mirroring upstream evaluateCandidate's
+    // minStart); expansion and right-trimming may not cross it.
+    minStart?: number;
   }
 
   const evaluate = (picked: CutPick, usedLongCut: boolean, evalOpts: EvalOptions = {}): Chunk | null => {
-    const { requireSizeCheck = false, meta = null } = evalOpts;
+    const { requireSizeCheck = false, meta = null, minStart: evalMinStart } = evalOpts;
+    if (picked.start < first) return null;
     if (meta) meta.nextSearchEnd = picked.start - 1;
     if (picked.pointerOnly) {
       const resultAt = picked.end;
@@ -488,6 +577,8 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
       if (!callId) return null;
       const pairStart = callIndex.get(callId);
       if (pairStart === undefined || pairStart > resultAt) return null;
+      // 1.1.23: a pointer pair may not start behind the system floor.
+      if (pairStart < first) return null;
       if (meta) meta.nextSearchEnd = pairStart - 1;
       // 1.1.18 (#91): the pointer span closes forward over the rest of
       // its tool pair (parallel calls share one assistant entry, so the
@@ -548,7 +639,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
     // expansion is reused when the final start is the furthest one
     // reached (furthestExpanded guard).
     const boundaryFloor = items.reduce((found, item, index) => (item.checkpoint ? index : found), -1);
-    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first);
+    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut && longSpan ? longSpan.start : first, evalMinStart ?? first);
     const buildCardFor = (spanStart: number): Card =>
       buildCard(spanText(spanStart, candidateEnd), liveText(spanStart, candidateEnd), spanObjs(spanStart, candidateEnd), { midTurn: opts.midTurn === true, cwd: opts.midTurn === true ? opts.cwd : undefined });
     let start = picked.start;
@@ -561,6 +652,7 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
         const previous = expandedStart - 1;
         if (isCheckpointEntry(entries[previous])) break;
         if (entries[previous].role === "user") break;
+        if (entries[previous].role === "system") break;
         const nextTokens = expandedTokens + entries[previous].tokens;
         if (nextTokens > CHUNK_MAX) break;
         const trialCard = buildCardFor(previous);
@@ -812,20 +904,66 @@ export function selectNewestChunk(entries: SpanEntry[], opts: SelectOptions = {}
   const longChunk = longPicked
     ? evaluate(longPicked, true, { meta: longMeta })
     : null;
+  let selected: Chunk | null = null;
   if (ordinaryEntry && longChunk) {
     const longSaved = netSavedOf(longChunk.tokens, longChunk.card.text);
     const longFinishesDrain = !(draining &&
       typeof cutOptions.totalTokens === "number" &&
       cutOptions.totalTokens - longSaved > KEEP_ROUND_TOKENS);
-    if (longSaved > ordinaryEntry.saved &&
-        (longChunk.end <= ordinaryEntry.endIndex || longFinishesDrain)) {
-      return longChunk;
-    }
-    return ordinaryEntry.chunk;
+    selected = longSaved > ordinaryEntry.saved &&
+        (longChunk.end <= ordinaryEntry.endIndex || longFinishesDrain)
+      ? longChunk
+      : ordinaryEntry.chunk;
+  } else if (ordinaryEntry) {
+    selected = ordinaryEntry.chunk;
+  } else if (longChunk) {
+    selected = longChunk;
+  } else {
+    selected = untrimmedNonShrinkingFallback || longMeta.nonShrinkingChunk;
   }
-  if (ordinaryEntry) return ordinaryEntry.chunk;
-  if (longChunk) return longChunk;
-  const nonShrinking = untrimmedNonShrinkingFallback || longMeta.nonShrinkingChunk;
-  if (nonShrinking) return nonShrinking;
+  if (!selected) return null;
+  // 1.1.23 mid-turn todo protection (upstream selectOrdinary's wrapper
+  // over pickOrdinary): turn-end selection is unchanged. A mid-turn
+  // span covering a protected todo update is shrunk inside its own
+  // original window — re-running the picker with an earlier end could
+  // move the cut into a previously cached prefix. The whole tool batch
+  // carrying the todo call stays together; the more recent (cheaper)
+  // suffix side is tried first, then the older side. Each side must
+  // clear chunkMin, be pointer-allowed, evaluate with its own start
+  // as the left floor and the size check on, and save at least
+  // MID_TURN_MIN_GAIN; the surviving side is marked todoSplit so the
+  // cost gate applies the warm-prompt margin. No side works, a
+  // pointer chunk, or a todo outside any finished round: no cut.
+  if (opts.midTurn !== true) return selected;
+  const todoUpdates = visibleTodoUpdates(entries);
+  if (todoUpdates.length === 0) return selected;
+  const todoIndex = protectedTodoIndex(todoUpdates, selected.start, selected.end);
+  if (todoIndex < 0) return selected;
+  if (selected.pointerOnly) return null;
+  const group = toolRounds.find((round) => {
+    const groupStart = visible[round.start]?.index;
+    const groupEnd = visible[round.end]?.index;
+    return groupStart !== undefined && groupEnd !== undefined && groupStart <= todoIndex && todoIndex <= groupEnd;
+  });
+  if (!group) return null;
+  const groupStart = visible[group.start].index;
+  const groupEnd = visible[group.end].index;
+  const sides: [number, number][] = [
+    [groupEnd + 1, selected.end],
+    [selected.start, groupStart - 1],
+  ];
+  for (const [sideStart, sideEnd] of sides) {
+    if (sideStart > sideEnd || nonUserGainBetween(sideStart, sideEnd) < CHUNK_MIN ||
+        !pointerSpanAllowed(items, sideStart, sideEnd, engine)) continue;
+    const part = evaluate(
+      { start: sideStart, end: sideEnd, tokens: sumTokens(sideStart, sideEnd), gain: nonUserGainBetween(sideStart, sideEnd) },
+      false,
+      { requireSizeCheck: true, minStart: sideStart },
+    );
+    if (!part || part.start < sideStart || part.end > sideEnd) continue;
+    if (protectedTodoIndex(todoUpdates, part.start, part.end) >= 0) continue;
+    if (netSavedOf(part.tokens, part.card.text) < MID_TURN_MIN_GAIN) continue;
+    return { ...part, todoSplit: true };
+  }
   return null;
 }

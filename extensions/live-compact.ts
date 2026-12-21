@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.22
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.23
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -80,7 +80,12 @@
 // invalid instead of passable, and tightens mid-turn file labels: only a
 // verified paired call's target, made relative to the session cwd, is
 // printed. Its shadow-recovery retry and per-cut trigger logging are
-// host-side (PORTING.md #61).
+// host-side (PORTING.md #61). 1.1.23 protects the newest successful
+// open todo list in mid-turn cuts (the span shrinks inside its window
+// to keep the whole todo batch live, and a split cut needs a framed
+// card of margin over the rewrite estimate on a warm prompt) and
+// moves the system floor to the last system entry; its DSH 0.3
+// summary/preset/model-switch machinery is host-side (PORTING.md #62).
 //
 // No model is called for the cuts themselves, exactly like the original's
 // spine cuts. When the card gate refuses (prose-heavy span), nothing is cut
@@ -250,6 +255,7 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
     if (role === "user") turn = (turn ?? 0) + 1;
     const content = Array.isArray(message?.content) ? message.content : [];
     const toolCalls: string[] = [];
+    const calls: CallInfo[] = [];
     for (const block of content) {
       if (block?.type === "toolCall" && typeof block.id === "string") {
         toolCalls.push(block.id);
@@ -266,16 +272,32 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
             else if (typeof record.filePath === "string") filePath = record.filePath;
             else if (typeof record.file_path === "string") filePath = record.file_path;
           }
+          // 1.1.23: a todo_write call's list, for the mid-turn todo
+          // protection in select.ts. Arguments arrive as an object in
+          // Pi; a JSON string form is parsed the way upstream's
+          // parseToolArguments does. Anything unparsable stays
+          // undefined and selection treats the update conservatively.
+          let todos: unknown;
+          if (name === "todo_write") {
+            let parsed: unknown = block.arguments;
+            if (typeof parsed === "string") {
+              try { parsed = JSON.parse(parsed); } catch { parsed = undefined; }
+            }
+            if (parsed && typeof parsed === "object") todos = (parsed as Record<string, unknown>).todos;
+          }
           // 1.1.22: a reused id replaces the index entry — a result must
           // pair with its own call (the entry pushed earlier keeps the
           // previous CallInfo object), never the first call's target.
-          callIndex.set(block.id, {
+          const info: CallInfo = {
             id: block.id,
             name,
             command: callCommand(name, block.arguments),
             filePath,
             seq: entries.length,
-          });
+            todos,
+          };
+          callIndex.set(block.id, info);
+          calls.push(info);
         }
       }
     }
@@ -291,6 +313,7 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
       isError: message?.isError === true,
       turn,
       call: toolResultFor ? callIndex.get(toolResultFor) || null : null,
+      calls: calls.length > 0 ? calls : undefined,
       backgroundStart: toolResultFor ? Boolean(backgroundJobId(text)) : false,
       seq: entries.length,
     });
