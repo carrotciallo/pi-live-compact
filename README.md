@@ -195,7 +195,7 @@ Pi 版保持同名同默认值，并额外钳制 `MIN ≤ MAX`（见 PORTING.md 
 ## 测试
 
 ```sh
-npm test   # node --test，卡片构建器、模式判定、选段逻辑、取回存档、冷却与处理器接线共 135 个用例（handler 用例需 node_modules 里能解析到 typebox，在 Pi 机器上链到 Pi 自带的那份即可）
+npm test   # node --test，卡片构建器、模式判定、选段逻辑、取回存档、冷却与处理器接线共 155 个用例（handler 用例需 node_modules 里能解析到 typebox，在 Pi 机器上链到 Pi 自带的那份即可）
 ```
 
 ## 许可与来源
