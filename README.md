@@ -5,16 +5,16 @@
 Live Compact 就是边做边压。活着的时候就压，不等窗口堆满。
 
 这是 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)（MerkyorLynn，MIT）
-到 Pi coding agent 的忠实移植：原理、阈值与卡片算法与原版 1.1.23 一致，
+到 Pi coding agent 的忠实移植：原理、阈值与卡片算法与原版 1.2.1 一致，
 宿主机制差异逐项记在 [PORTING.md](./PORTING.md)。
 
 Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一次」。
 这个扩展不等：上下文超过 **2 万 token**，就在每个 turn 结束时把**最新结束的一段**
-在本地切掉——不调用模型、毫秒级（仅额外注册 `spine_recall` 供取回被切原文）。切点前面的原文不动，前缀缓存照旧命中；
+在本地切掉——不调用模型、毫秒级（另注册 `spine_recall` 与 `live_compact_context` 两个取回／折叠工具，见下文三层融合一条）。切点前面的原文不动，前缀缓存照旧命中；
 被切段替换成一张抽取式卡片，且只有当卡片能证明「硬行一条没丢」时才下刀；
 散文占比太高的段不切，留给 Pi 自带 compaction，原理同原版的 wait-80 路由。
 
-当前语义（与上游 1.1.23 同步）：
+当前语义（与上游 1.2.1 同步）：
 
 - **双模式**：端点按地址判定——`strata` 服务商、loopback、局域网与 Tailscale
   段地址算**本地模式**（照旧积极切，切点只落在最后一条用户消息之后）；
@@ -123,6 +123,28 @@ Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一
   段内最大的几条工具原文存进会话旁边的存档文件，卡上的「原文存档」行给出
   取回编号（条目 id），模型需要原文时按编号取回，不用重新读取源文件
   （原版靠宿主的 shadow 检索做这件事，Pi 没有，移植版用工具补齐）。
+- **三层融合与 Penro Loop**（1.2.0/1.2.1）：在本地小切之上再叠两层，全都由
+  Penro 的缓存经济学策略（按模型价目卡、缓存写倍率与在线估算的复用期／
+  摘要成本，用期望值决定何时动手）驱动——
+  **入站归档**：大工具结果在进入上下文之前先按动态门槛判定，值得的就把
+  原文存进会话旁的 vault 存档（`<会话文件>.penro.jsonl`），上下文里只留
+  结构化预览（JSON 给键与样本、普通文本给头尾与首个错误行）加一条
+  `[shadow:ingress:<调用 id>]` 指针；`read` 的门槛是 12000 token 硬顶，
+  其余工具按实测经济学不等式决定，错误结果另有 8000 token 地板；
+  **阶段折叠**：策略判定某段已完成历史值得折叠时，每次请求尾部会多出一条
+  瞬态的 `<live_compact_notice>` 邀请，模型可单独调用 `live_compact_context`
+  的 `fold` 把若干已完成阶段换成自写摘要（附多层折叠目录，原文进 vault、
+  可按 `fold:<id>` 分页取回，也可 `find` 检索分组、`read` 读 `cut:<id>` 与
+  入站原文）；折叠在 Pi 里由工具校验与归档、在随后的 turn_end 边界以
+  context_edit 落地（PORTING #66）。`live_compact_context` 与 `spine_recall`
+  并存，前者是 Penro 层的读／找／折工具，后者仍是小切卡的取回口。
+  `SPINE_LOCAL_CUT=0` 关掉本地小切进入原生 Penro 模式（只剩入站归档与
+  阶段折叠）；入站归档与阶段折叠可分别用 `SPINE_INGRESS_OFFLOAD=0`、
+  `SPINE_STAGE_FOLD=0` 关，归档附加下限 `SPINE_INGRESS_MIN_TOKENS` 默认 0
+  （完全由策略动态计算），折叠保守度 `SPINE_FOLD_CONSERVATISM` 默认 auto
+  （flash/lite/mini 等轻量模型自动取 lambda=2 与保真契约）。被后来的小切
+  切掉的入站预览，其指针会由卡片继续携带（`[shadow:cut:<id>]` 行），
+  原文始终可达。
 
 与原版的一处天然改进：Pi 会话文件是 append-only，被切的原文条目仍在档里，
 所以不需要原版那个只增不删的明文 shadow 目录——序号指针直接指向会话条目。
@@ -158,6 +180,11 @@ pi -e /path/to/pi-live-compact/extensions/live-compact.ts
 | `SPINE_POINTER_TOKENS` | `32000` | 单条工具结果超过此值只留指针、不摘原文 |
 | `SPINE_CHUNK_MIN` | `1000` | 一刀的最少收益（非用户 token） |
 | `SPINE_CHUNK_MAX` | `32000` | 一刀最多切的 token 数 |
+| `SPINE_LOCAL_CUT` | 未设（开） | 设为 `0` 时关掉本地小切（轮中、轮末与捕获），进入原生 Penro 模式，只保留入站归档与阶段折叠（1.2.0） |
+| `SPINE_INGRESS_OFFLOAD` | 未设（开） | 设为 `0` 时关掉大工具结果的入站归档（1.2.0） |
+| `SPINE_INGRESS_MIN_TOKENS` | `0` | 入站归档的附加下限（token）；0 表示完全由 Penro 策略动态计算（1.2.0） |
+| `SPINE_STAGE_FOLD` | 未设（开） | 设为 `0` 时关掉阶段折叠（notice 与 fold 动作）（1.2.0） |
+| `SPINE_FOLD_CONSERVATISM` | `auto` | 折叠保守度：`auto` / `light` / `standard` 或正数倍率（1.2.0） |
 
 `SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` 上游已于 1.0.9 正式采纳为环境变量，
 Pi 版保持同名同默认值，并额外钳制 `MIN ≤ MAX`（见 PORTING.md #18）。
@@ -174,5 +201,8 @@ npm test   # node --test，卡片构建器、模式判定、选段逻辑、取�
 ## 许可与来源
 
 MIT，见 [LICENSE](./LICENSE)。原作 © Merkyor，Pi 移植 © carrotciallo。
+1.2.0 起融合的 Penro Loop 策略代码源自 Xiangjin Xie 的
+[penro-loop](https://github.com/muzhi-xie/penro-loop)（Apache-2.0），
+归属与许可见 [NOTICE](./NOTICE) 与 [LICENSE-PENRO](./LICENSE-PENRO)。
 原理与测评背景见原版仓库与说明页：
 https://github.com/MerkyorLynn/dsh-live-compact

@@ -30,6 +30,32 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4);
 }
 
+// 1.2.0 (upstream plan.js): the checkpoint kind set grows by spine-fold.
+// Pi entries carry no source kind, so the port classifies projected
+// entries in penro-host.ts; this predicate is the single source for the
+// kind names wherever a kind is available.
+export function isCheckpointKind(kind: string | undefined | null): boolean {
+  return kind === "spine-checkpoint" || kind === "spine-fold" || kind === "compact-checkpoint";
+}
+
+// 1.2.0 (upstream plan.js): keep the original ingress target reachable
+// when a later local cut summarizes a preview. Only the enclosing
+// tool's own ID can be carried. Pi messages arrive pre-flattened by the
+// handler, so each item carries its toolCallId and text directly.
+export function checkpointPointers(
+  compactionId: string,
+  messages: readonly { toolCallId?: string | null; text: string }[],
+): { type: "text"; text: string } {
+  const pointers = new Set(["[shadow:cut:" + compactionId + "]"]);
+  for (const message of messages) {
+    const id = message.toolCallId;
+    if (!id || !/^[A-Za-z0-9_@.-]{1,240}$/.test(id) || id.includes("..")) continue;
+    const pointer = "[shadow:ingress:" + id + "]";
+    if (message.text.includes(pointer)) pointers.add(pointer);
+  }
+  return { type: "text", text: [...pointers].join("\n") };
+}
+
 export type SourceRole = "user" | "assistant" | "tool" | "other";
 
 // Pi calls the tool-result role "toolResult"; upstream calls it "tool".

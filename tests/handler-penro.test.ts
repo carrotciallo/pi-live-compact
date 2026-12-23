@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+// Penro wiring at the handler level (1.2.0): the hybrid local-cut
+// gate, the tool_result ingress offload, and the context notice ->
+// live_compact_context fold -> turn_end landing chain. Like
+// handler.test.ts, these skip when typebox is not resolvable (outside
+// Pi); on cachyos they must run and pass.
+let liveCompact: any = null;
+try {
+  liveCompact = (await import("../extensions/live-compact.ts")).default;
+} catch {
+  liveCompact = null;
+}
+
+function makeExtension() {
+  const handlers = new Map<string, Function>();
+  const tools = new Map<string, any>();
+  const appended: { customType: string; data: any }[] = [];
+  const pi = {
+    on: (name: string, fn: Function) => handlers.set(name, fn),
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+    appendEntry: (customType: string, data: any) => appended.push({ customType, data }),
+  };
+  liveCompact(pi);
+  const dir = mkdtempSync(join(tmpdir(), "spine-penro-"));
+  const sessionFile = join(dir, "session.jsonl");
+  let projection: any[] = [];
+  const ctx: any = {
+    getContextUsage: () => ({ tokens: 33000, contextWindow: 40000 }),
+    model: {
+      id: "gpt-5.4",
+      provider: "test",
+      baseUrl: "http://127.0.0.1:9",
+      contextWindow: 40000,
+      cost: { input: 2.5, cacheRead: 0.25, output: 15, cacheWrite: 2.5 },
+    },
+    modelRegistry: { getAll: () => [] },
+    sessionManager: {
+      getSessionFile: () => sessionFile,
+      getSessionId: () => "sess-handler",
+      getBranch: () => [],
+      buildSessionProjection: () => ({ entries: projection }),
+    },
+    ui: { notify: () => {} },
+    cwd: dir,
+  };
+  return {
+    handlers,
+    tools,
+    appended,
+    ctx,
+    setProjection: (entries: any[]) => { projection = entries; },
+    turnEnd: handlers.get("turn_end") as Function,
+    context: handlers.get("context") as Function,
+    toolResult: handlers.get("tool_result") as Function,
+    sessionStart: handlers.get("session_start") as Function,
+  };
+}
+
+const msg = (id: string, message: any) => ({ sourceEntry: { id }, messages: [message] });
+const textMsg = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
+const callMsg = (id: string, name: string, args: any) => ({
+  role: "assistant",
+  content: [{ type: "toolCall", id, name, arguments: args }],
+});
+const resultMsg = (callId: string, text: string) => ({
+  role: "toolResult",
+  toolCallId: callId,
+  content: [{ type: "text", text }],
+});
+
+function stageProjection(withFoldCall: boolean) {
+  const body = Array.from({ length: 900 }, (_, i) => `stage output line ${i} with detail`).join("\n");
+  const entries: any[] = [
+    msg("u1", textMsg("user", "build the thing")),
+    msg("a1", callMsg("c1", "read", { path: "src/a.ts" })),
+    msg("t1", resultMsg("c1", body)),
+    msg("a2", callMsg("c2", "bash", { command: "npm test" })),
+    msg("t2", resultMsg("c2", body)),
+    msg("u2", textMsg("user", "next stage please")),
+  ];
+  if (withFoldCall) entries.push(msg("a3", callMsg("foldcall", "live_compact_context", { action: "fold" })));
+  return entries;
+}
+
+test("SPINE_LOCAL_CUT=0 stands the cut passes down but keeps the turn alive (1.2.0)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  process.env.SPINE_LOCAL_CUT = "0";
+  try {
+    const ext = makeExtension();
+    await ext.sessionStart({}, ext.ctx);
+    const event = { context: { contextEntries: stageProjection(false) }, toolResults: [] };
+    assert.equal(await ext.turnEnd(event, ext.ctx), undefined);
+  } finally {
+    delete process.env.SPINE_LOCAL_CUT;
+  }
+});
+
+test("tool_result ingress offloads a large bash result into the vault preview (1.2.0)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const ext = makeExtension();
+  await ext.sessionStart({}, ext.ctx);
+  const big = Array.from({ length: 4000 }, (_, i) => `output line ${i} with some text`).join("\n");
+  const result = await ext.toolResult(
+    { toolName: "bash", toolCallId: "call-big", input: { command: "npm test" }, content: [{ type: "text", text: big }], isError: false },
+    ext.ctx,
+  );
+  assert.ok(result?.content?.[0]?.text.includes("[shadow:ingress:call-big]"));
+  const small = await ext.toolResult(
+    { toolName: "bash", toolCallId: "call-small", input: { command: "true" }, content: [{ type: "text", text: "ok" }], isError: false },
+    ext.ctx,
+  );
+  assert.equal(small, undefined);
+});
+
+test("context notice invites the fold; the tool commits it and turn_end lands it (1.2.0)", async (t) => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const ext = makeExtension();
+  await ext.sessionStart({}, ext.ctx);
+  ext.setProjection(stageProjection(false));
+  const noticed = await ext.context({ messages: [textMsg("user", "build the thing")] }, ext.ctx);
+  const noticeText = noticed?.messages?.at(-1)?.content?.[0]?.text ?? "";
+  assert.ok(noticeText.includes("<live_compact_notice>"), noticeText);
+  // The model answers with a lone fold call; its assistant entry joins
+  // the projection before the tool executes.
+  ext.setProjection(stageProjection(true));
+  const tool = ext.tools.get("live_compact_context");
+  assert.ok(tool);
+  const groupIds = /r(\d+)\.\.r(\d+)/.exec(noticeText);
+  assert.ok(groupIds, noticeText);
+  const outcome = await tool.execute(
+    "foldcall",
+    { action: "fold", changes: [{ start_id: `r${groupIds[1]}`, end_id: `r${groupIds[2]}`, text: "Stage one is built and tested." }] },
+    undefined, undefined, ext.ctx,
+  );
+  assert.ok(JSON.parse(outcome.content[0].text).folded?.[0]?.startsWith("fold:"));
+  const landed = await ext.turnEnd(
+    { context: { contextEntries: stageProjection(true) }, toolResults: [resultMsg("foldcall", "{}")] },
+    ext.ctx,
+  );
+  assert.ok(landed?.entries?.length > 0);
+  const first = landed.entries.find((draft: any) => draft.replacement);
+  assert.ok(first?.replacement?.content?.[0]?.text.includes("Stage one is built and tested."));
+  assert.ok(ext.appended.some((entry) => entry.customType === "spine-fold"));
+});

@@ -1,4 +1,4 @@
-// Live Compact for Pi — a faithful port of dsh-live-compact 1.1.23
+// Live Compact for Pi — a faithful port of dsh-live-compact 1.2.1
 // (MIT, MerkyorLynn) to Pi's extension boundary API.
 //
 // The DSH original hooks its host's compaction engine on agent idle and
@@ -86,6 +86,14 @@
 // card of margin over the rewrite estimate on a warm prompt) and
 // moves the system floor to the last system entry; its DSH 0.3
 // summary/preset/model-switch machinery is host-side (PORTING.md #62).
+// 1.2.0/1.2.1 fuse in Penro Loop as a third layer (PORTING.md #63-#66):
+// hybrid settings gate the local cut itself (SPINE_LOCAL_CUT=0 enters
+// pure Penro mode), large tool results are offloaded at ingress to a
+// vault sidecar with a structured preview left in place, and a
+// per-request notice invites the model to fold completed stages
+// through the live_compact_context tool when Penro's cache economics
+// say the fold pays. The DSH-side PTC hot-upgrade, preset gate, V4
+// session repair and settings UI stay host-side (PORTING.md #67).
 //
 // No model is called for the cuts themselves, exactly like the original's
 // spine cuts. When the card gate refuses (prose-heavy span), nothing is cut
@@ -101,6 +109,7 @@
 import {
   backgroundJobId,
   callCommand,
+  checkpointPointers,
   estimateTokens,
   fallbackProviderURL,
   insertCardUsageLine,
@@ -108,6 +117,8 @@ import {
   resolveEngine,
   type EngineResolution,
 } from "./plan.ts";
+import { piHybridSettings } from "./penro.ts";
+import { PenroController, VaultStore, offloadIngress } from "./penro-host.ts";
 import { Type } from "typebox";
 import {
   createOfficialCompactionTracker,
@@ -159,6 +170,9 @@ interface PiModel {
   id?: string;
   provider?: string;
   baseUrl?: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  cost?: { input?: number; cacheRead?: number; output?: number; cacheWrite?: number };
 }
 
 interface PiContext {
@@ -166,8 +180,25 @@ interface PiContext {
   cwd?: string;
   model?: PiModel;
   modelRegistry?: { getAll?: () => PiModel[] };
-  sessionManager?: { getSessionFile?: () => string | undefined };
+  sessionManager?: {
+    getSessionFile?: () => string | undefined;
+    getSessionId?: () => string | undefined;
+    getBranch?: () => { type?: string; customType?: string; data?: unknown }[];
+    buildSessionProjection?: () => { entries?: ProjectedEntry[] } | undefined;
+  };
   ui?: { notify?: (message: string, level: string) => void };
+}
+
+interface ContextEvent {
+  messages?: PiMessage[];
+}
+
+interface ToolResultEvent {
+  toolName: string;
+  toolCallId: string;
+  input?: unknown;
+  content?: PiContentBlock[];
+  isError?: boolean;
 }
 
 interface TurnEndEvent {
@@ -191,6 +222,18 @@ interface PiExtensionAPI {
     event: "turn_end",
     handler: (event: TurnEndEvent, ctx: PiContext) => Promise<{ entries: ContextEditDraft[] } | undefined>,
   ): void;
+  on(
+    event: "context",
+    handler: (event: ContextEvent, ctx: PiContext) => Promise<{ messages: PiMessage[] } | undefined>,
+  ): void;
+  on(
+    event: "tool_result",
+    handler: (
+      event: ToolResultEvent,
+      ctx: PiContext,
+    ) => Promise<{ content: PiContentBlock[] } | undefined>,
+  ): void;
+  appendEntry?: (customType: string, data?: unknown) => void;
   registerTool(tool: {
     name: string;
     label: string;
@@ -200,7 +243,8 @@ interface PiExtensionAPI {
     parameters: unknown;
     execute: (
       toolCallId: string,
-      params: { ref?: unknown; toFile?: unknown } | undefined,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      params: any,
       signal: unknown,
       onUpdate: unknown,
       ctx: PiContext,
@@ -370,11 +414,51 @@ export default function liveCompact(pi: PiExtensionAPI) {
 
   // Archive of cut tool-result originals, served by spine_recall.
   const store = new RecallStore();
+  // 1.2.0 Penro layer: vault sidecar + per-session controller, and the
+  // set of projected entries that are fold cards (rebuilt from the
+  // session's spine-fold records on session_start).
+  const vault = new VaultStore();
+  const foldCards = new Map<string, string>();
+  let penro: PenroController | null = null;
   const bindStore = (ctx: PiContext) => {
     try {
       store.bind(ctx?.sessionManager?.getSessionFile?.());
+      vault.bind(ctx?.sessionManager?.getSessionFile?.(), ctx?.sessionManager?.getSessionId?.());
     } catch {
       // Archive binding must never break a turn.
+    }
+  };
+  const ensurePenro = (ctx: PiContext): PenroController => {
+    if (!penro) {
+      penro = new PenroController({
+        vault,
+        foldCards,
+        cutLookup: (id) => store.get(id)?.text,
+      });
+    }
+    try {
+      penro.configure({
+        id: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
+        cost: ctx?.model?.cost,
+        contextWindow: ctx?.model?.contextWindow ?? ctx?.getContextUsage?.()?.contextWindow,
+        maxTokens: ctx?.model?.maxTokens,
+      });
+    } catch {
+      // Pricing configuration must never break a turn.
+    }
+    return penro;
+  };
+  const compactionIdsOf = (projected: readonly ProjectedEntry[]): Set<string> =>
+    new Set(
+      projected
+        .filter((item) => item?.sourceEntry?.type === "compaction")
+        .map((item) => item.sourceEntry.id),
+    );
+  const projectionOf = (ctx: PiContext): ProjectedEntry[] => {
+    try {
+      return ctx?.sessionManager?.buildSessionProjection?.()?.entries ?? [];
+    } catch {
+      return [];
     }
   };
   pi.on("session_start", async (_event, ctx) => {
@@ -382,7 +466,20 @@ export default function liveCompact(pi: PiExtensionAPI) {
     maxTurnGrowth = 0;
     midBudget = null;
     compactionTracker = createOfficialCompactionTracker();
+    penro = null;
+    foldCards.clear();
     bindStore(ctx);
+    try {
+      for (const entry of ctx?.sessionManager?.getBranch?.() ?? []) {
+        if (entry?.type !== "custom" || entry?.customType !== "spine-fold") continue;
+        const data = entry.data as { foldId?: unknown; firstEntryId?: unknown } | undefined;
+        if (typeof data?.foldId === "string" && typeof data?.firstEntryId === "string") {
+          foldCards.set(data.firstEntryId, data.foldId);
+        }
+      }
+    } catch {
+      // Fold recognition degrades to in-memory only, never a crash.
+    }
   });
   pi.registerTool({
     name: "spine_recall",
@@ -406,10 +503,117 @@ export default function liveCompact(pi: PiExtensionAPI) {
     },
   });
 
+  // 1.2.0: the Penro context tool (upstream's live_compact_context).
+  // Read/find serve the vault and the group inventory; fold validates
+  // against the current notice grant and lands at the enclosing
+  // turn_end boundary (penro-host.ts, PORTING.md #66).
+  pi.registerTool({
+    name: "live_compact_context",
+    label: "Live Compact Context",
+    description:
+      "Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold', changes=[{start_id, end_id?, text}]) ONLY when a <live_compact_notice> is present.",
+    promptSnippet: "live_compact_context: read archived context, find groups, or fold completed stages when a notice invites it",
+    promptGuidelines: [
+      "Call live_compact_context with action='fold' only when a <live_compact_notice> is present, and call it alone (no other tool calls in the same message).",
+    ],
+    parameters: Type.Object({
+      action: Type.String({ description: "read | find | fold | replace" }),
+      target: Type.Optional(Type.String()),
+      offset: Type.Optional(Type.Integer()),
+      limit: Type.Optional(Type.Integer()),
+      query: Type.Optional(Type.String()),
+      column: Type.Optional(Type.Integer()),
+      queries: Type.Optional(Type.Array(Type.String())),
+      changes: Type.Optional(
+        Type.Array(
+          Type.Object({
+            start_id: Type.String(),
+            end_id: Type.Optional(Type.String()),
+            text: Type.String(),
+          }),
+        ),
+      ),
+    }),
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      bindStore(ctx);
+      const controller = ensurePenro(ctx);
+      const projected = projectionOf(ctx);
+      const entries = toSpanEntries(projected);
+      const result = await controller.execute(params ?? {}, entries, { toolCallId }, compactionIdsOf(projected));
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(result) }],
+        details: { found: true },
+      };
+    },
+  });
+
+  // 1.2.0 ingress: a tool result is offloaded to the vault before it
+  // enters the context when Penro's measured economics say the preview
+  // is cheaper than carrying the original (penro-ingress.js mapping).
+  pi.on("tool_result", async (event, ctx) => {
+    if (process.env.SPINE_STAND_DOWN === "1") return;
+    bindStore(ctx);
+    const controller = ensurePenro(ctx);
+    const preview = offloadIngress({
+      name: event.toolName,
+      callId: event.toolCallId,
+      args: event.input,
+      isError: event.isError === true,
+      blocks: (event.content ?? []) as { type: string; text?: string }[],
+      controller,
+      settings: piHybridSettings(),
+      vault,
+    });
+    if (!preview) return;
+    return {
+      content: [
+        { type: "text" as const, text: preview },
+        ...(event.content ?? []).filter((block) => block?.type !== "text"),
+      ],
+    };
+  });
+
+  // 1.2.0 stage fold: per request, refresh the Penro observation and,
+  // when the policy's economics authorize a fold, append the transient
+  // <live_compact_notice> invitation (upstream appends it to the
+  // request inside its llm stream wrap; Pi's context boundary is the
+  // same point).
+  pi.on("context", async (event, ctx) => {
+    if (process.env.SPINE_STAND_DOWN === "1") return;
+    bindStore(ctx);
+    const controller = ensurePenro(ctx);
+    const projected = projectionOf(ctx);
+    if (projected.length === 0) return;
+    const entries = toSpanEntries(projected);
+    const usage = ctx.getContextUsage?.();
+    const latest = typeof usage?.tokens === "number" ? usage.tokens : 0;
+    const messages = event.messages ?? [];
+    let lastOutput: number | undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const candidate = messages[i] as PiMessage & { usage?: { output?: unknown } };
+      if (candidate?.role === "assistant") {
+        if (typeof candidate.usage?.output === "number") lastOutput = candidate.usage.output;
+        break;
+      }
+    }
+    controller.observe(entries, latest, lastOutput);
+    if (!piHybridSettings().stageFold) return;
+    const notice = controller.notice(entries, compactionIdsOf(projected));
+    if (!notice) return;
+    return {
+      messages: [
+        ...messages,
+        { role: "user", content: [{ type: "text" as const, text: notice }] } as PiMessage,
+      ],
+    };
+  });
+
   pi.on("turn_end", async (event, ctx) => {
     // Stand-down (1.1.6, PORTING.md #32): read per turn, matching upstream.
     if (process.env.SPINE_STAND_DOWN === "1") return;
     bindStore(ctx);
+    const hybrid = piHybridSettings();
+    const penroCtl = ensurePenro(ctx);
     const usage = ctx.getContextUsage?.();
     const projected = event.context?.contextEntries ?? [];
     let work = toSpanEntries(projected);
@@ -423,6 +627,50 @@ export default function liveCompact(pi: PiExtensionAPI) {
     // settle the turn baseline or the growth tracker; those belong to
     // the run's final turn_end.
     const midRun = Array.isArray(event.toolResults) && event.toolResults.length > 0;
+    // 1.2.0 stage fold landing: a fold the model committed through
+    // live_compact_context during this run replaces its span here, at
+    // the same boundary the cuts use (upstream replaces the surface
+    // inside the tool call; Pi tools cannot, PORTING.md #66). A fold
+    // lands regardless of the local-cut gate and the big gate.
+    if (penroCtl.pendingFold) {
+      const plans = penroCtl.pendingFold;
+      penroCtl.pendingFold = null;
+      const drafts: ContextEditDraft[] = [];
+      const landedPlans: typeof plans = [];
+      let delta = 0;
+      for (const plan of plans) {
+        const at = work.findIndex((entry) => entry.id === plan.entryIds[0]);
+        if (at < 0) continue;
+        const span = work.slice(at, at + plan.entryIds.length);
+        if (span.some((entry, i) => entry.id !== plan.entryIds[i])) continue;
+        const removed = span.reduce((sum, entry) => sum + entry.tokens, 0);
+        const cardTokens = estimateTokens(plan.cardText);
+        delta += cardTokens - removed;
+        drafts.push(...span.map((entry, i) => (
+          i === 0
+            ? { type: "context_edit" as const, targetId: entry.id, replacement: { content: [{ type: "text" as const, text: plan.cardText }] } }
+            : { type: "context_edit" as const, targetId: entry.id, replacement: null }
+        )));
+        foldCards.set(plan.entryIds[0], plan.foldId);
+        try {
+          pi.appendEntry?.("spine-fold", {
+            foldId: plan.foldId,
+            firstEntryId: plan.entryIds[0],
+            entryIds: plan.entryIds,
+            target: plan.target,
+          });
+        } catch {
+          // The in-memory fold-card set still serves this process.
+        }
+        landedPlans.push(plan);
+      }
+      if (landedPlans.length > 0) {
+        penroCtl.onFoldCommitted(landedPlans, delta);
+        ctx.ui?.notify?.(`spine fold x${landedPlans.length} total=${hostTotal} -> ${Math.max(0, hostTotal + delta)}`, "info");
+        if (!midRun) settleTurnBaseline();
+        return { entries: drafts };
+      }
+    }
     if (hostTotal >= BIG_GATE) {
       if (!midRun) settleTurnBaseline();
       return;
@@ -434,10 +682,22 @@ export default function liveCompact(pi: PiExtensionAPI) {
     // restored history and never yields.
     const official = latestOfficialCompaction(projected);
     if (compactionTracker.observe(official)) {
+      // 1.2.0: Penro hears about native compactions too (its
+      // estimators treat them as a surface reset, upstream's
+      // commitOfficialRegion generation check).
+      penroCtl.onNativeCompacted();
       if (!midRun) settleTurnBaseline();
       return;
     }
     if (inCooldownWindow(official, COOLDOWN_MS)) {
+      if (!midRun) settleTurnBaseline();
+      return;
+    }
+
+    // 1.2.0 hybrid gate: SPINE_LOCAL_CUT=0 is pure Penro mode — every
+    // local-cut path (turn-end, mid-turn, capture) stands down, while
+    // ingress offload and stage fold above keep working.
+    if (!hybrid.localCut) {
       if (!midRun) settleTurnBaseline();
       return;
     }
@@ -463,6 +723,16 @@ export default function liveCompact(pi: PiExtensionAPI) {
           };
         });
       if (recallItems.length > 0) cardText += `\n${recallHint(recallItems)}`;
+      // 1.2.0 (upstream checkpointPointers): when this cut summarizes
+      // an ingress preview, carry the ingress pointer onto the card so
+      // the archived original stays reachable through the cut.
+      if (recallItems.length > 0 && span.some((entry) => entry.text.includes("[shadow:ingress:"))) {
+        const pointers = checkpointPointers(
+          span[0].id,
+          span.map((entry) => ({ toolCallId: entry.toolResultFor, text: entry.text })),
+        );
+        if (pointers.text.includes("[shadow:ingress:")) cardText += `\n${pointers.text}`;
+      }
       const cardTokens = estimateTokens(cardText);
       // 1.1.22 (#19): with no valid base cost the cut cannot be shown to
       // shrink its span — keep the original instead of passing the gate.
@@ -530,6 +800,12 @@ export default function liveCompact(pi: PiExtensionAPI) {
       for (const item of assembled.recallItems) store.put(item);
       budget.after = Math.max(0, hostTotal - chunk.tokens + assembled.cardTokens);
       budget.charges.push({ step, rewrite: Math.max(0, budget.after - chunk.prefix) });
+      // 1.2.0: Penro rent retirement for the local prune.
+      penroCtl.onLocalPrune(
+        { removedTokens: chunk.tokens, summaryTokens: assembled.cardTokens, chunkStart: chunk.start, chunkEnd: chunk.end },
+        [...work.slice(0, chunk.start), { ...assembled.span[0], text: assembled.cardText, tokens: assembled.cardTokens }, ...work.slice(chunk.end + 1)],
+        compactionIdsOf(projected),
+      );
       ctx.ui?.notify?.(`spine mid-turn cut total=${hostTotal} -> ${budget.after}`, "info");
       return { entries: draftsFor(assembled.span, assembled.cardText) };
     }
@@ -582,6 +858,12 @@ export default function liveCompact(pi: PiExtensionAPI) {
       work = [...work.slice(0, chunk.start), cardEntry, ...work.slice(chunk.end + 1)];
       simTotal = Math.max(0, simTotal - (chunk.tokens - cardTokens));
       cuts += 1;
+      // 1.2.0: Penro rent retirement for the local prune.
+      penroCtl.onLocalPrune(
+        { removedTokens: chunk.tokens, summaryTokens: cardTokens, chunkStart: chunk.start, chunkEnd: chunk.end },
+        work,
+        compactionIdsOf(projected),
+      );
       if (!drain) break;
     }
     turnBase = simTotal;

@@ -8,20 +8,20 @@ not after the window has filled up.
 This is a faithful port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.1.23, and the host-mechanism differences are
+card algorithm match upstream 1.2.1, and the host-mechanism differences are
 listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
 threshold, then call the model once for a big summarisation. This extension
 does not wait. Once the context exceeds **20,000 tokens**, at the end of every
 turn it cuts the **most recently finished chunk** locally — no model call,
-done in milliseconds (registering only `spine_recall` so cut originals stay reachable). Everything before the cut point is left
+done in milliseconds (it also registers the `spine_recall` and `live_compact_context` tools so cut originals stay reachable and stages can fold — see the three-layer bullet below). Everything before the cut point is left
 untouched, so the prefix cache keeps hitting. The cut span is replaced by an
 extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.1.23 (synced with upstream):
+Semantics at 1.2.1 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -198,6 +198,37 @@ Semantics at 1.1.23 (synced with upstream):
   the recall ref (the entry id). A model that still needs the original calls
   the tool instead of re-reading the source file. (Upstream covers this with
   the host's shadow search; Pi has none, so the port supplies the tool.)
+- **Three-layer hybrid with Penro Loop** (1.2.0/1.2.1): two more layers sit
+  on top of the local cut, all driven by Penro's cache-economics policy
+  (per-model price cards, cache-write multipliers and online-estimated
+  reuse horizons / summary costs, deciding by expected value).
+  **Ingress offload**: a large tool result is judged against a dynamic
+  threshold before it enters the context; when it pays, the verbatim output
+  is archived to a vault sidecar next to the session (`<session>.penro.jsonl`)
+  and only a structured preview stays in context (keys and samples for JSON,
+  head/tail plus the first error line for plain text) with a
+  `[shadow:ingress:<call id>]` pointer. Reads use a 12,000-token hard cap as
+  their threshold, other tools use the measured-economics inequality, and
+  error results get an 8,000-token floor. **Stage fold**: when the policy
+  authorizes folding completed history, each request gains a transient
+  `<live_compact_notice>` invitation; the model may call
+  `live_compact_context` alone with action `fold` to replace completed
+  stage ranges with its own summary (with a multi-level fold directory;
+  originals land in the vault and page back via `fold:<id>`, groups can be
+  searched with `find`, and `cut:<id>` / ingress originals read back with
+  `read`). In Pi the tool validates and archives, and the replacement lands
+  as context edits at the enclosing turn_end boundary (PORTING #66).
+  `live_compact_context` coexists with `spine_recall`: the former is the
+  Penro layer's read/find/fold tool, the latter stays the cut cards'
+  retrieval port. `SPINE_LOCAL_CUT=0` turns the local cut off for pure
+  Penro mode (ingress offload and stage fold only); offload and fold can
+  be disabled separately with `SPINE_INGRESS_OFFLOAD=0` and
+  `SPINE_STAGE_FOLD=0`; `SPINE_INGRESS_MIN_TOKENS` (default 0, fully
+  dynamic) adds a floor, and `SPINE_FOLD_CONSERVATISM` (default `auto`;
+  light models automatically get lambda=2 and the fidelity contract)
+  tunes folding. When a later local cut summarizes an ingress preview,
+  the card carries its pointer onward (a `[shadow:cut:<id>]` line), so
+  the original stays reachable.
 
 One natural improvement over upstream: Pi session files are append-only and
 the cut entries stay on record, so upstream's append-only plaintext shadow
@@ -237,6 +268,11 @@ Same names and meanings as upstream:
 | `SPINE_POINTER_TOKENS` | `32000` | A single tool result above this is pointerised, not excerpted |
 | `SPINE_CHUNK_MIN` | `1000` | Minimum gain (non-user tokens) for one cut |
 | `SPINE_CHUNK_MAX` | `32000` | Maximum tokens per cut |
+| `SPINE_LOCAL_CUT` | unset (on) | Set to `0` to disable the local cut (mid-turn, turn-end and capture) and enter pure Penro mode, keeping ingress offload and stage fold (1.2.0) |
+| `SPINE_INGRESS_OFFLOAD` | unset (on) | Set to `0` to disable ingress offload of large tool results (1.2.0) |
+| `SPINE_INGRESS_MIN_TOKENS` | `0` | Extra floor (tokens) for ingress offload; 0 means fully dynamic Penro calculation (1.2.0) |
+| `SPINE_STAGE_FOLD` | unset (on) | Set to `0` to disable stage folding (the notice and the fold action) (1.2.0) |
+| `SPINE_FOLD_CONSERVATISM` | `auto` | Fold conservatism: `auto` / `light` / `standard` or a positive multiplier (1.2.0) |
 
 `SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` were adopted as environment variables
 upstream in 1.0.9; the Pi port keeps the same names and defaults while
@@ -256,6 +292,9 @@ npm test   # node --test, 135 cases covering the card builder, engine resolution
 ## License and origin
 
 MIT, see [LICENSE](./LICENSE). Original work © Merkyor, Pi port
-© carrotciallo. For the principles and evaluation background, see the
+© carrotciallo. The Penro Loop policy code fused in since 1.2.0 comes
+from Xiangjin Xie's [penro-loop](https://github.com/muzhi-xie/penro-loop)
+(Apache-2.0); see [NOTICE](./NOTICE) and [LICENSE-PENRO](./LICENSE-PENRO).
+For the principles and evaluation background, see the
 upstream repository and its explainer page:
 https://github.com/MerkyorLynn/dsh-live-compact
