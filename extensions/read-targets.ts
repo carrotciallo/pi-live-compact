@@ -354,6 +354,21 @@ function inputTokens({ text, literal, shell }: InputToken): string[] {
   return literal && (!shell || !/["'`\r\n()[\]{},;]/.test(text)) ? [text] : text.split(splitInputs);
 }
 
+export function reusePaths(tool: string, args: unknown): string[] {
+  const parsed = argumentsOf(args);
+  if (!parsed || !isReadTool(tool)) return [];
+  const paths = new Set<string>();
+  for (const input of readInputs(tool, parsed)) {
+    for (const raw of inputTokens(input)) {
+      if (!raw || raw.length > 4096 || raw.startsWith("-") || isArchivePath(raw)) continue;
+      if (!input.literal && !/\.[a-z0-9]{1,12}$/i.test(raw)) continue;
+      const path = normalizeReadPath(raw);
+      if (path) paths.add(path);
+    }
+  }
+  return [...paths];
+}
+
 function isReadTool(tool: string): boolean {
   return directReadTools.has(tool) || shells.has(tool) || tool === "str_replace_editor" ||
     tool === "pwsh" || tool === "powershell";

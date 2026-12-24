@@ -321,8 +321,8 @@ test("v13: override is experimental-only, boolean, single-summary and never a de
   );
   // Unknown fields are still refused under experimental.
   await assert.rejects(
-    commit("experimental", [{ start_id: "x000004", text: "a", correction: true }]),
-    /Invalid fold change/,
+    commit("experimental", [{ start_id: "x000004", text: "a", correction: true, override: true }]),
+    /Choose one correction mode for a single summary/,
   );
   await assert.rejects(
     commit("experimental", [{ start_id: "x000004", text: "a", bogus: 1 }]),
@@ -402,7 +402,7 @@ test("v13: the notice advertises text:null reconciliation and mentions override 
       preset,
     );
     assert.equal(notice.includes("override:true"), preset === "experimental", preset);
-    assert.equal(notice.includes("correction:true"), false, preset);
+    assert.equal(notice.includes("correction:true"), preset === "experimental", preset);
   }
 });
 

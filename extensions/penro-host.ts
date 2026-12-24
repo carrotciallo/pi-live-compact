@@ -18,7 +18,7 @@ import {
 import { dirname, resolve, sep } from "node:path";
 import { readable } from "./structure-view.ts";
 import { foldIndex } from "./fold-index.ts";
-import { isArchiveRead, isPureRead } from "./read-targets.ts";
+import { isArchiveRead, isPureRead, reusePaths } from "./read-targets.ts";
 import { estimateTokens, isCheckpointKind } from "./plan.ts";
 import {
   POLICY_PRIORS,
@@ -596,6 +596,9 @@ export function offloadIngress(input: OffloadInput): string | undefined {
     throw error;
   }
   controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
+  if (policy.settings.preset === "experimental") {
+    while (controller.pending.size > 256) controller.pending.delete(controller.pending.keys().next().value!);
+  }
   controller.log("ingress-offload", { ingressSavedTokens: total - cost });
   return preview;
 }
@@ -805,12 +808,14 @@ function revivesTodo(
 
 // Upstream 1.3.0 commit() change shape: `text: null` deletes an obsolete
 // entry; `override` (experimental only) allows a non-shrinking in-place
-// rewrite of a single summary.
+// rewrite of a single summary; `correction` (experimental only) appends a
+// factual correction at the tail of one summary, keeping the original.
 export type FoldChange = {
   start_id: string;
   end_id?: string;
   text: string | null;
   override?: boolean;
+  correction?: boolean;
 };
 
 export class PenroController {
@@ -823,13 +828,23 @@ export class PenroController {
   grant: PenroGrant | null = null;
   busy = false;
   pendingFold: FoldPlan[] | null = null;
+  // Upstream 1.3.0 pendingCorrection: a correction authorized by the
+  // experimental preset, waiting for the host to append `correctionText`
+  // to the tool output tail. No surface entry is ever replaced.
+  pendingCorrection: {
+    target: string;
+    sourceId: string;
+    sourceEntryIds: string[];
+    text: string;
+    grantedEntryIds: string[];
+  } | null = null;
   lastOutputTokens: number | undefined;
   model: string | undefined;
   tier: { lambda: number; activeWorkHysteresis: number; fidelityContract: boolean } | undefined;
   rates: [number, number, number] = [10, 1, 50];
   cacheWriteMultiplier = 1;
   contextWindow = 200000;
-  stats = { ingressOffloadCount: 0, ingressSavedTokens: 0, stageFoldCount: 0, recallCount: 0 };
+  stats = { ingressOffloadCount: 0, ingressSavedTokens: 0, stageFoldCount: 0, recallCount: 0, foldCorrectionCount: 0 };
   // Upstream 1.2.4: same-turn rejection circuit breaker. Read by the
   // host diagnostics; reset at a new user turn, native compaction or a
   // successful fold.
@@ -862,7 +877,7 @@ export class PenroController {
     this.stats.ingressSavedTokens += details.ingressSavedTokens ?? 0;
   }
 
-  configure(model: PenroModelInfo | undefined): this {
+  configure(model: PenroModelInfo | undefined, preset = runtimePreset()): this {
     const modelId = model?.id;
     const tier = resolveModelConservatism(modelId, this.settings.foldConservatism);
     const window = model?.contextWindow ?? this.contextWindow ?? 200000;
@@ -878,8 +893,8 @@ export class PenroController {
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
     if (this.model !== modelId) this.invalidateGrant();
     this.model = modelId;
-    const preset = runtimePreset();
     if (this.policy && this.policy.settings.preset !== preset) {
+      this.pendingCorrection = null;
       this.invalidateGrant();
       this.pending.clear();
       this.lastRead.clear();
@@ -914,6 +929,21 @@ export class PenroController {
 
   invalidateGrant(): void {
     this.grant = null;
+  }
+
+  // Host hand-off point: the handler appends the returned text to the
+  // live_compact_context tool output tail. The pending correction is
+  // consumed once — upstream flushCorrection() runs on the tool result of
+  // the call step, before any later event can cancel it — so the hand-off
+  // is unconditional here; the handler's tool-output tail cannot be reached
+  // by any other event.
+  takeCorrection(): string | undefined {
+    const pending = this.pendingCorrection;
+    if (!pending) return undefined;
+    this.pendingCorrection = null;
+    if (this.policy?.settings.preset !== "experimental") return undefined;
+    this.stats.foldCorrectionCount++;
+    return `\n${pending.text}`;
   }
 
   resetFoldRejections(): void {
@@ -958,6 +988,7 @@ export class PenroController {
   }
 
   onNativeCompacted(): void {
+    this.pendingCorrection = null;
     this.resetFoldRejections();
     this.onSurfaceChanged();
     this.lastOutputTokens = undefined;
@@ -1006,6 +1037,7 @@ export class PenroController {
   observe(entries: SpanEntry[], latestTokens: number, lastOutputTokens?: number): void {
     const userCount = entries.filter((e) => e.role === "user").length;
     if (this.lastUserCount >= 0 && userCount > this.lastUserCount) {
+      this.pendingCorrection = null;
       this.turnFoldRejections = 0;
       this.foldPausedForTurn = false;
       this.invalidateGrant();
@@ -1026,7 +1058,19 @@ export class PenroController {
     if (lastAssistant && lastAssistant.id !== this.lastAssistantId) {
       this.lastAssistantId = lastAssistant.id;
       this.steps++;
-      for (const path of stepFiles(lastAssistant, this.vault.sessionDir)) {
+      const calls = lastAssistant.calls ?? [];
+      const legacy = this.policy?.settings.preset === "paper-v1" || calls.some(call => !call.id);
+      const paths = legacy ? stepFiles(lastAssistant, this.vault.sessionDir) : new Set<string>();
+      if (!legacy) {
+        // Only correlate results after this assistant; hosts can reuse call IDs.
+        const results = entries.slice(entries.lastIndexOf(lastAssistant) + 1);
+        const ok = new Set(results.filter(e => e.role === "toolResult" && !e.isError).map(e => e.toolResultFor));
+        for (const call of calls) {
+          if (!ok.has(call.id)) continue;
+          for (const path of reusePaths(call.name, call.args ?? { path: call.filePath, command: call.command })) paths.add(path);
+        }
+      }
+      for (const path of paths) {
         const previous = this.lastRead.get(path);
         if (previous !== undefined) this.policy?.onReuseObserved(this.steps - previous, false);
         this.lastRead.delete(path);
@@ -1164,7 +1208,7 @@ export class PenroController {
         "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
         "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
         this.policy.settings.preset === "experimental" &&
-          "For one summary only: override:true explicitly permits a non-shrinking in-place rewrite.",
+          "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
         this.tier?.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
       ].filter(Boolean).join("\n");
       const entriesText = shown.map(({ first, last, tokens }) => {
@@ -1300,7 +1344,7 @@ export class PenroController {
     // group against the grant, as upstream's verify() does.
     const tail = entries[entries.length - 1];
     try {
-      if (this.busy || this.pendingFold) throw Error("Session busy");
+      if (this.busy || this.pendingFold || this.pendingCorrection) throw Error("Session busy");
       // Fold must be called alone: the calling assistant entry is the
       // projection tail and carries this call as its only tool call
       // (upstream's soloCall, minus the PTC nesting branch — PORTING #66).
@@ -1321,7 +1365,9 @@ export class PenroController {
         throw Error("No current fold notice");
       this.busy = true;
       try {
-        const result = this.commitFold(groups, entries, args.changes);
+        const result = Array.isArray(args.changes) && args.changes.some((change) => change && typeof change === "object" && change.correction !== undefined && change.correction !== false)
+          ? this.commitCorrection(groups, entries, args.changes)
+          : this.commitFold(groups, entries, args.changes);
         this.resetFoldRejections();
         return result;
       } finally {
@@ -1388,10 +1434,10 @@ export class PenroController {
     }
     const used = new Set<string>();
     // Upstream 1.3.0: fields outside the preset's change shape are refused.
-    // Correction is not ported (PORTING.md), so an experimental change may
-    // carry only `override` beside the base fields.
+    // An experimental change may carry `override` or `correction` beside
+    // the base fields.
     const experimental = this.policy?.settings.preset === "experimental";
-    const fields = ["start_id", "end_id", "text", ...(experimental ? ["override"] : [])];
+    const fields = ["start_id", "end_id", "text", ...(experimental ? ["override", "correction"] : [])];
     const plans = changes.map((change, index) => {
       if (!change || typeof change !== "object" || Array.isArray(change)) {
         armRetry();
@@ -1576,6 +1622,69 @@ export class PenroController {
     }));
     this.invalidateGrant();
     return { folded: plans.map((p) => p.target) };
+  }
+
+  // Upstream 1.3.0 stageCorrection(): an experimental append-only factual
+  // correction to a single summary. The original summary stays untouched;
+  // the correction text is archived like a fold (verbatim transcript plus
+  // directory under a fresh fold target) and handed back to the host as
+  // `correctionText` to append to the tool output tail. Nothing is placed
+  // in pendingFold: the surface is never replaced.
+  private commitCorrection(
+    groups: PenroGroup[],
+    entries: SpanEntry[],
+    changes: FoldChange[],
+  ): { corrected: string; correctionText: string } {
+    const grant = this.grant as PenroGrant;
+    if (this.policy?.settings.preset !== "experimental")
+      throw Error("Correction requires the experimental preset");
+    if (changes.length !== 1) throw Error("Append one correction at a time");
+    const change = changes[0];
+    if (!change || typeof change !== "object" || Array.isArray(change))
+      throw Error("Invalid fold change");
+    if (Object.keys(change).some((key) => !["start_id", "end_id", "text", "correction", "override"].includes(key)))
+      throw Error("Invalid fold change");
+    if (
+      (change.correction !== undefined && change.correction !== true) ||
+      (change.override !== undefined && typeof change.override !== "boolean") ||
+      change.override === true ||
+      (change.end_id !== undefined && change.end_id !== change.start_id) ||
+      typeof change.text !== "string" || !change.text.trim() || change.text.length > 32000 ||
+      /<\/?penro_directory\b/.test(change.text)
+    )
+      throw Error("Choose one correction mode for a single summary");
+    const source = groups.find((g) => g.id === change.start_id);
+    const tailGroup = groups[groups.length - 1];
+    if (!source?.complete || source.kind !== "summary" || !tailGroup || source.end >= tailGroup.start)
+      throw Error("Choose one correction mode for a single summary");
+    // Authorization and freshness: the summary must still be the listed
+    // block with exactly the same entry signature and the same texts.
+    if (grant.spans.get(source.id) !== source.entryIds.join(","))
+      throw Error("Protected or stale range");
+    if (
+      source.entryIds.some((id, k) => {
+        const e = entries.find((x) => x.id === id);
+        return !e || e.text !== source.texts[k]?.text;
+      })
+    )
+      throw Error("Protected or stale range");
+    const updates = visibleTodoUpdates(entries);
+    if (protectedTodoIndex(updates, source.start, source.end) >= 0)
+      throw Error("Unbalanced or non-contiguous range");
+    const foldId = cryptoRandomUUID();
+    const target = "fold:" + foldId;
+    const dir = directory([source], target, this.estimate, this.vault, this.foldCards);
+    this.vault.archiveBatch([{ target, text: dir.transcript, extra: { catalog: dir.catalog } }]);
+    const text = change.text.trim();
+    this.pendingCorrection = {
+      target,
+      sourceId: source.id,
+      sourceEntryIds: [...source.entryIds],
+      text,
+      grantedEntryIds: [...grant.entryIds],
+    };
+    this.invalidateGrant();
+    return { corrected: source.id, correctionText: `Correction to ${source.id}: ${text}` };
   }
 
   // Called by the turn_end boundary once the fold's context_edit

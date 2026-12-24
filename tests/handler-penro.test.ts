@@ -23,6 +23,7 @@ function makeExtension(opts: { appendEntry?: boolean; notify?: (...args: any[]) 
   const pi: any = {
     on: (name: string, fn: Function) => handlers.set(name, fn),
     registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerCommand: (name: string, command: any) => handlers.set(name, command.handler),
   };
   if (opts.appendEntry !== false) {
     pi.appendEntry = (customType: string, data: any) => appended.push({ customType, data });
@@ -120,6 +121,30 @@ test("tool_result ingress offloads a large bash result into the vault preview (1
     ext.ctx,
   );
   assert.equal(small, undefined);
+});
+
+test("controls replay per branch, block new folds and ingress, and leave archive reads live", async t => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const messages: string[] = [];
+  const ext = makeExtension({ notify: s => messages.push(s) });
+  const command = (args: string) => ext.handlers.get("live-compact")!(args, ext.ctx);
+  await ext.sessionStart({}, ext.ctx);
+  await command("preset experimental");
+  const event = { toolName: "bash", toolCallId: "big", input: { command: "npm test" }, content: [{ type: "text", text: "a long line of output\n".repeat(4000) }] };
+  assert.ok(await ext.toolResult(event, ext.ctx));
+  await command("freeze");
+  ext.setBranch(ext.appended.map(entry => ({ ...entry, type: "custom" })));
+  await ext.sessionStart({}, ext.ctx);
+  await command("status");
+  assert.match(messages.at(-1)!, /"frozen":true.*experimental/);
+  assert.equal(await ext.toolResult({ ...event, toolCallId: "other" }, ext.ctx), undefined);
+  const run = (args: any) => ext.tools.get("live_compact_context").execute("id", args, undefined, undefined, ext.ctx);
+  await assert.rejects(run({ action: "fold" }), /paused/);
+  assert.ok(JSON.parse((await run({ action: "read", target: "ingress:big" })).content[0].text).lines.length);
+  ext.setBranch([]);
+  await ext.handlers.get("session_tree")!({}, ext.ctx);
+  await command("status");
+  assert.match(messages.at(-1)!, /"frozen":false/);
 });
 
 test("context notice invites the fold; the tool commits it and turn_end lands it (1.2.0)", async (t) => {

@@ -117,6 +117,8 @@ import {
   resolveEngine,
   type EngineResolution,
 } from "./plan.ts";
+import { LiveControls, CONTROLS_HINT } from "./controls.ts";
+import { Economics } from "./economics.ts";
 import { piHybridSettings } from "./penro.ts";
 import { PenroController, VaultStore, offloadIngress } from "./penro-host.ts";
 import {
@@ -234,6 +236,8 @@ interface ContextEditDraft {
 }
 
 interface PiExtensionAPI {
+  registerCommand?(name: string, options: { description: string; handler(args: string, ctx: PiContext): Promise<void> }): void;
+  on(event: "message_end" | "session_tree" | "session_shutdown", handler: (event: any, ctx: PiContext) => void): void;
   on(event: "session_start", handler: (_event: unknown, ctx: PiContext) => Promise<void>): void;
   on(
     event: "turn_end",
@@ -358,6 +362,7 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
             id: block.id,
             name,
             command: callCommand(name, block.arguments),
+            args: block.arguments,
             filePath,
             seq: entries.length,
             todos,
@@ -551,6 +556,18 @@ export default function liveCompact(pi: PiExtensionAPI) {
 
   // Archive of cut tool-result originals, served by spine_recall.
   const store = new RecallStore();
+  let economics = new Economics();
+  const controls = new LiveControls(() => economics.lines());
+  const paused = () => controls.frozen || process.env.SPINE_STAND_DOWN === "1";
+  const counts = () => ({ cuts: 0, saved: 0, rewrite: 0, rewriteHeavy: 0 });
+  let review = counts();
+  const recordCut = (trigger: string, saved: number, rewrite: number, cuts = 1) => {
+    review.cuts += cuts;
+    review.saved += saved;
+    review.rewrite += rewrite;
+    if (rewrite > saved) review.rewriteHeavy++;
+    economics.record(`cut:${trigger}`, saved, rewrite, trigger, cuts);
+  };
   // 1.2.0 Penro layer: vault sidecar + per-session controller, and the
   // set of projected entries that are fold cards (rebuilt from the
   // session's spine-fold records on session_start).
@@ -594,7 +611,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
         cost: ctx?.model?.cost,
         contextWindow: ctx?.model?.contextWindow ?? ctx?.getContextUsage?.()?.contextWindow,
         maxTokens: ctx?.model?.maxTokens,
-      });
+      }, controls.preset);
     } catch {
       // Pricing configuration must never break a turn.
     }
@@ -691,7 +708,15 @@ export default function liveCompact(pi: PiExtensionAPI) {
       return [];
     }
   };
-  pi.on("session_start", async (_event, ctx) => {
+  const restore = async (_event: unknown, ctx: PiContext) => {
+    economics.flushPending();
+    economics = new Economics();
+    review = counts();
+    controls.restore([]);
+    try {
+      economics.bind(ctx.sessionManager?.getSessionFile?.());
+      controls.restore(ctx.sessionManager?.getBranch?.() ?? []);
+    } catch { controls.frozen = true; }
     turnBase = null;
     maxTurnGrowth = 0;
     midBudget = null;
@@ -716,6 +741,32 @@ export default function liveCompact(pi: PiExtensionAPI) {
     } catch {
       // Fold recognition degrades to in-memory only, never a crash.
     }
+  };
+  pi.on("session_start", restore);
+  pi.on("session_tree", restore);
+  pi.on("session_shutdown", () => economics.flushPending());
+  pi.on("message_end", ({ message }) => {
+    if (message?.role !== "assistant") return;
+    economics.observe("", { ...message.usage, model: message.model && `${message.provider}/${message.model}`,
+      interrupted: message.usage?.interrupted || ["aborted", "error"].includes(message.stopReason) });
+  });
+  pi.registerCommand?.("live-compact", {
+    description: CONTROLS_HINT,
+    async handler(args, ctx) {
+      try {
+        const reply = /^stats\s+--review(?:\s+--json)?$/.test(args.trim())
+          ? JSON.stringify(review)
+          : controls.command(args, (type, data) => {
+              if (!pi.appendEntry) throw Error("Session persistence unavailable");
+              if (penro?.busy || penro?.pendingFold || penro?.pendingCorrection) throw Error("Session busy");
+              pi.appendEntry(type, data);
+              penro?.invalidateGrant();
+              turnBase = midBudget = null;
+              maxTurnGrowth = 0;
+            }, () => JSON.stringify({ ...controls.status(), ...review, ...penro?.stats, guardReason }));
+        ctx.ui?.notify?.(reply, "info");
+      } catch (e) { ctx.ui?.notify?.(String(e), "error"); }
+    },
   });
   pi.registerTool({
     name: "spine_recall",
@@ -766,6 +817,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
             start_id: Type.String(),
             end_id: Type.Optional(Type.String()),
             text: Type.Union([Type.String(), Type.Null()], { description: "Summary, or null to archive and omit an authorized range" }),
+            correction: Type.Optional(Type.Boolean({ description: "Experimental: append a correction without replacing the summary" })),
             override: Type.Optional(Type.Boolean({ description: "Experimental: allow a single non-shrinking summary update" })),
           }, { additionalProperties: false }),
           { minItems: 1, maxItems: 8 },
@@ -780,10 +832,13 @@ export default function liveCompact(pi: PiExtensionAPI) {
       // 1.2.4 append-only guard: a folded span would rewrite the signed
       // or encrypted reasoning prefix, so fold is refused while it holds
       // (read and find keep working).
+      if (paused() && !["read", "find"].includes(params?.action)) throw Error("Live Compact is paused");
       if ((params?.action === "fold" || params?.action === "replace") && appendOnlyBlock(ctx, projected)) {
         throw Error("Append-only reasoning guard: fold is paused for this signed or encrypted route");
       }
       const result = await controller.execute(params ?? {}, entries, { toolCallId }, compactionIdsOf(projected));
+      // Pi persists the JSON result (including correctionText) as the tool message.
+      if (result && typeof result === "object" && "corrected" in result) controller.takeCorrection();
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
         details: { found: true },
@@ -795,7 +850,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
   // enters the context when Penro's measured economics say the preview
   // is cheaper than carrying the original (penro-ingress.js mapping).
   pi.on("tool_result", async (event, ctx) => {
-    if (process.env.SPINE_STAND_DOWN === "1") return;
+    if (paused()) return;
     bindStore(ctx);
     const controller = ensurePenro(ctx);
     const preview = offloadIngress({
@@ -839,7 +894,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
     // Older hosts without the hooks: the guard still sees the live model.
   }
   pi.on("context", async (event, ctx) => {
-    if (process.env.SPINE_STAND_DOWN === "1") return;
+    if (paused()) return;
     bindStore(ctx);
     const controller = ensurePenro(ctx);
     const projected = projectionOf(ctx);
@@ -877,7 +932,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
 
   pi.on("turn_end", async (event, ctx) => {
     // Stand-down (1.1.6, PORTING.md #32): read per turn, matching upstream.
-    if (process.env.SPINE_STAND_DOWN === "1") return;
+    if (paused()) return;
     bindStore(ctx);
     const hybrid = piHybridSettings();
     const penroCtl = ensurePenro(ctx);
@@ -1079,6 +1134,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
       if (!assembled.recallItems.every(item => store.put(item))) return;
       budget.after = Math.max(0, hostTotal - chunk.tokens + assembled.cardTokens);
       budget.charges.push({ step, rewrite: Math.max(0, budget.after - chunk.prefix) });
+      recordCut("mid-turn", hostTotal - budget.after, Math.max(0, budget.after - chunk.prefix));
       // 1.2.0: Penro rent retirement for the local prune.
       penroCtl.onLocalPrune(
         { removedTokens: chunk.tokens, summaryTokens: assembled.cardTokens, chunkStart: chunk.start, chunkEnd: chunk.end },
@@ -1156,6 +1212,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
     let simTotal = hostTotal;
     const drafts: ContextEditDraft[] = [];
     let cuts = 0;
+    let firstPrefix = hostTotal;
     for (let pass = 0; pass < 8; pass += 1) {
       if (drain && simTotal <= KEEP_ROUND_TOKENS) break;
       const chunk = selectNewestChunk(work, { engine, totalTokens: simTotal, drain });
@@ -1197,6 +1254,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
       };
       work = [...work.slice(0, chunk.start), cardEntry, ...work.slice(chunk.end + 1)];
       simTotal = Math.max(0, simTotal - (chunk.tokens - cardTokens));
+      firstPrefix = Math.min(firstPrefix, chunk.prefix);
       cuts += 1;
       // 1.2.0: Penro rent retirement for the local prune.
       penroCtl.onLocalPrune(
@@ -1208,6 +1266,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
     }
     turnBase = simTotal;
     if (cuts === 0) return;
+    recordCut("turn-end", hostTotal - simTotal, Math.max(0, simTotal - firstPrefix), cuts);
     ctx.ui?.notify?.(`spine cut x${cuts} total=${hostTotal} -> ${simTotal}`, "info");
     return { entries: drafts };
   });

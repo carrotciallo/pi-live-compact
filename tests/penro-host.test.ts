@@ -87,6 +87,30 @@ test("groupsOf classifies user/work/summary and pairing completeness", () => {
   assert.deepEqual(kinds.map((g) => g.kind), ["user", "summary", "summary"]);
 });
 
+test("only successful reads train modern reuse estimates, paper keeps legacy paths", () => {
+  for (const preset of ["latest", "experimental", "paper-v1"] as const) {
+    const { controller } = makeController();
+    controller.configure(undefined, preset);
+    const calls = ["read", "read", "edit"].map((name, i) => ({ id: `c${i}`, name, filePath: `file${i}.ts`, seq: 0, command: "" }));
+    controller.observe([
+      entry({ id: "a", role: "assistant", calls, toolCalls: calls.map(c => c.id) }),
+      ...calls.map((c, i) => entry({ id: `r${i}`, role: "toolResult", toolResultFor: c.id, isError: i === 1 })),
+    ], 100);
+    assert.deepEqual([...controller.lastRead.keys()], preset === "paper-v1" ? calls.map(c => c.filePath) : ["file0.ts"]);
+  }
+});
+
+test("experimental evicts oldest unread ingress reference at 256", () => {
+  const { controller, vault } = makeController();
+  controller.configure({ id: "gpt-5.4" }, "experimental");
+  for (let i = 0; i < 256; i++) controller.pending.set(`old${i}`, 1);
+  assert.ok(offloadIngress({ name: "bash", callId: "fresh", args: { command: "npm test" }, isError: false,
+    blocks: [{ type: "text", text: "output line with some text\n".repeat(5000) }], controller, settings: piHybridSettings({}), vault }));
+  assert.equal(controller.pending.size, 256);
+  assert.equal(controller.pending.has("old0"), false);
+  assert.ok(controller.pending.has("ingress:fresh"));
+});
+
 test("ingress offload archives a large bash result and leaves a preview with the shadow pointer", () => {
   const { controller, vault } = makeController();
   const big = Array.from({ length: 4000 }, (_, i) => `output line ${i} with some text`).join("\n");

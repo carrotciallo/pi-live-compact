@@ -106,6 +106,8 @@ export const KEEP_ROUNDS = parsePositiveInt(process.env.SPINE_KEEP_ROUNDS, 3);
 export const KEEP_ROUND_TOKENS = parsePositiveInt(process.env.SPINE_KEEP_ROUND_TOKENS, 32000);
 
 export interface CallInfo {
+  /** Untruncated input for read reuse classification; not rendered on cards. */
+  args?: unknown;
   id: string;
   name: string;
   command: string;
