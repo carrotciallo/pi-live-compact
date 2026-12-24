@@ -1,4 +1,4 @@
-// Penro Loop policy core, ported from dsh-live-compact 1.2.0/1.2.1
+// Penro Loop policy core, ported from dsh-live-compact 1.2.0/1.2.1/1.3.0
 // (penro-presets.js / penro-rates.js / penro-estimators.js /
 // penro-policy.js, plus hybridSettings from settings.js).
 //
@@ -31,6 +31,15 @@ export function resolvePreset(value: string | undefined = process.env.PENRO_PRES
   if (value === "vnext") return "latest";
   if (value === "latest" || value === "paper-v1" || value === "experimental") return value;
   throw Error("Unknown preset. Choose latest, vnext, experimental or paper-v1.");
+}
+
+/** Pi runtime preset selector: reads SPINE_PENRO_PRESET, falling back to latest on unset/blank/unknown values. */
+export function runtimePreset(env: Record<string, string | undefined> = process.env): PenroPreset {
+  try {
+    return resolvePreset(env.SPINE_PENRO_PRESET ?? "latest");
+  } catch {
+    return "latest";
+  }
 }
 
 export interface PolicySettings {
@@ -227,6 +236,7 @@ export const POLICY_PRIORS = {
   EWMA_TAU_ALPHA: 0.25, // smooth online adaptation rate for tau
   ARCHIVE_FEEDBACK_DECAY: 0.9,
   ARCHIVE_MISS_BOOST: 1.35, // upward tau nudge when model reads back a compressed archive entry
+  MAX_CARRY_STEPS: 128, // upper bound on experimental carrySteps (1.3.0)
 
   INIT_STEP_DELTAS: [480, 915, 1584, 2024], // measured p50/p75/p90/p95 step sizes
   DELTA_WINDOW_LEN: 20, // sliding window size for online step-size quantiles
@@ -449,7 +459,7 @@ export class SessionEstimators {
   /** Updates compaction output & ratios; ignores pure-delete (summaryTokens=0) so ratios never collapse to 0. */
   observeCompaction(obs: CompactionObservation): void {
     if (this.experimental && this.intervalSteps > 0) {
-      this.carrySteps = 0.7 * this.carrySteps + 0.3 * Math.min(128, this.intervalSteps);
+      this.carrySteps = 0.7 * this.carrySteps + 0.3 * Math.min(POLICY_PRIORS.MAX_CARRY_STEPS, this.intervalSteps);
       this.intervalSteps = 0;
     }
     if (

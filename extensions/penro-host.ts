@@ -27,6 +27,7 @@ import {
   inventoryContext,
   piHybridSettings,
   resolveModelConservatism,
+  runtimePreset,
   resolvePriceRates,
   resolvePricingCliff,
   shouldOffloadMeasuredIngress,
@@ -839,10 +840,19 @@ export class PenroController {
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
     if (this.model !== modelId) this.invalidateGrant();
     this.model = modelId;
-    this.tier = tier;
+    const preset = runtimePreset();
+    if (this.policy && this.policy.settings.preset !== preset) {
+      this.invalidateGrant();
+      this.pending.clear();
+      this.lastRead.clear();
+      this.lastOutputTokens = undefined;
+      this.resetFoldRejections();
+      this.policy = null;
+    }
+    this.tier = { ...tier, fidelityContract: preset !== "paper-v1" && tier.fidelityContract };
     const config = {
-      ...tier,
-      preset: "latest",
+      ...this.tier,
+      preset,
       usableWindow: Math.max(Math.floor(window * 0.5), window - reserve),
       rates: this.rates,
       cliff: resolvePricingCliff(modelId),
