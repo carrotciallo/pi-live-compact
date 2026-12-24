@@ -15,6 +15,6 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test tests/plan.test.ts tests/select.test.ts tests/recall.test.ts tests/cooldown.test.ts tests/handler.test.ts tests/handler-drain.test.ts tests/penro.test.ts tests/penro-host.test.ts tests/handler-penro.test.ts"
+    "test": "node --experimental-strip-types --test \"tests/*.test.ts\""
   }
 }

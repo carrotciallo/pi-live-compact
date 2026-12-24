@@ -450,14 +450,14 @@ export function evidenceLines(spans: CardSpan[]): string[] {
   return lines;
 }
 
-export function demoteEvidence(line: string, ids: Set<string>): string {
+export function demoteEvidence(line: string, ids: Set<unknown>): string {
   const match = /\[([^\]]+)\]\s*$/.exec(String(line || "").trim());
   if (!match || !ids?.has?.(match[1])) return "";
   return String(line).trim();
 }
 
-export function admitEvidence(lines: string[], ids: Set<string>): string[] {
-  const known = ids instanceof Set ? ids : new Set(ids || []);
+export function admitEvidence(lines: string[], ids: Set<unknown>): string[] {
+  const known = ids instanceof Set ? ids : new Set<unknown>(ids || []);
   return (lines || []).map((line) => demoteEvidence(line, known)).filter(Boolean);
 }
 
@@ -651,7 +651,7 @@ export function resolveEngine(
   input: { provider?: string; baseURL?: string; env?: Record<string, string | undefined> } = {},
 ): EngineResolution {
   const env = input.env ?? (typeof process !== "undefined" ? process.env : {});
-  const override = String(env.SPINE_ENGINE || "").trim().toLowerCase();
+  const override = String(env.SPINE_ENGINE || env.SPINE_ENGINE_MODE || "").trim().toLowerCase();
   if (override === "local" || override === "cloud") return { engine: override, source: "env" };
   if (/strata/i.test(String(input.provider || ""))) return { engine: "local", source: "provider" };
   const host = hostOf(input.baseURL || "");
@@ -1344,7 +1344,7 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
       omittedOrdinaryToolLines += stats?.omittedOrdinaryToolLines || 0;
       // Keep the source role visible in Kept lines for compatibility, while the
       // card header and tool evidence section explicitly mark it untrusted.
-      return (stats?.hardLines || []).map((line) => ({ sourceId: source.id, role: source.role, line }));
+      return (stats?.hardLines || []).map((line): AttributedLine => ({ sourceId: source.id, role: sourceRole(source.role), line }));
     }
     if (source.role !== "user") return [];
     const seen = new Set<string>();
@@ -1353,7 +1353,7 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
       const line = raw.trim();
       if (!line || !isRequiredUserLine(line) || seen.has(line)) continue;
       seen.add(line);
-      required.push({ sourceId: source.id, role: source.role, line });
+      required.push({ sourceId: source.id, role: sourceRole(source.role), line });
     }
     return required;
   });
@@ -1385,8 +1385,8 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
   }
   const usersText = earlierUsers(claims);
   const coverage = checkCoverage({
-    sources,
-    requiredLines: hard,
+    sources: sources.map((source) => ({ id: source.id, role: sourceRole(source.role) })),
+    requiredLines: hard.map((item) => ({ ...item, role: sourceRole(item.role) })),
     keptLines: kept.map((item) => ({ sourceId: item.sourceId, text: item.line })),
   });
   const incompleteFailures = tools.incompleteFailures.filter(
@@ -1416,7 +1416,7 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
   const cleanKept: { role: SourceRole; line: string }[] = [];
   for (const item of coverage.keptLines) {
     const source = item.sourceId !== undefined ? sourceById.get(item.sourceId) : undefined;
-    if (source) cleanKept.push({ role: source.role, line: item.text });
+    if (source) cleanKept.push({ role: sourceRole(source.role), line: item.text });
   }
   used = cleanKept.reduce((total, item) => total + item.line.length, 0);
   const missing = coverage.missing.map((item) => item.text);
@@ -1462,15 +1462,18 @@ export function buildCard(spanText: string, liveText = "", spans: CardSpan[] | n
     failureDiagnosticsComplete: incompleteFailures.length === 0,
     scope: TRUNK_SCOPE,
     hardLines: hard.map((item) => item.line),
-    hardFacts: hard.map((item) => ({ role: item.role, line: item.line })),
+    hardFacts: hard.map((item) => ({ role: sourceRole(item.role), line: item.line })),
     hardCount: hard.length,
     omittedHard,
     deferred,
     missing,
-    missingFacts: coverage.missing.map((item) => ({
-      role: (item.sourceId !== undefined ? sourceById.get(item.sourceId)?.role : undefined) ?? "unknown",
-      line: item.text,
-    })),
+    missingFacts: coverage.missing.map((item) => {
+      const source = item.sourceId !== undefined ? sourceById.get(item.sourceId) : undefined;
+      return {
+        role: (source ? sourceRole(source.role) : undefined) ?? "unknown",
+        line: item.text,
+      };
+    }),
     omittedOrdinaryToolLines,
     uncovered: split.uncovered,
     keptChars: used,

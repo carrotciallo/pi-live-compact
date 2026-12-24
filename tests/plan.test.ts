@@ -237,6 +237,11 @@ test("estimateTokens counts kana and hangul at the CJK rate (1.1.13, issue #68)"
   assert.equal(estimateTokens("日本語テスト"), 4);
 });
 
+test("resolveEngine: SPINE_ENGINE_MODE is a fallback alias, not an override", () => {
+  assert.equal(resolveEngine({ env: { SPINE_ENGINE_MODE: " CLOUD " } }).engine, "cloud");
+  assert.equal(resolveEngine({ env: { SPINE_ENGINE_MODE: "cloud", SPINE_ENGINE: "local" } }).engine, "local");
+});
+
 test("resolveEngine: env override beats everything (1.0.7)", () => {
   assert.deepEqual(resolveEngine({ provider: "x", baseURL: "https://api.example.com", env: { SPINE_ENGINE: "local" } }), { engine: "local", source: "env" });
   assert.deepEqual(resolveEngine({ provider: "x", baseURL: "http://127.0.0.1:1", env: { SPINE_ENGINE: "cloud" } }), { engine: "cloud", source: "env" });
