@@ -122,6 +122,77 @@ test("a valid batch produces drafts only for the validated span, in order", () =
   assert.deepEqual(result.landed.map((l) => l.plan.foldId), ["f1"]);
 });
 
+test("empty cardText omits the whole span with no card on the first entry", () => {
+  // whitespace-only is not empty: it still writes a card.
+  const blank = buildFoldLanding([plan("f0", ["a"], " ")], work(["a"], 100), estimate);
+  assert.equal(blank.ok, true);
+  assert.equal(blank.drafts[0].replacement?.content[0].text, " ");
+  assert.equal(blank.carded.length, 1);
+  assert.equal(blank.archived.length, 0);
+
+  const entries = work(["a", "b", "c", "d"], 200);
+  const result = buildFoldLanding([plan("f1", ["b", "c"], "")], entries, estimate);
+  assert.equal(result.ok, true);
+  assert.equal(result.drafts.length, 2);
+  assert.deepEqual(result.drafts.map((d) => d.targetId), ["b", "c"]);
+  for (const draft of result.drafts) {
+    assert.equal(draft.type, "context_edit");
+    assert.equal(draft.replacement, null);
+  }
+  // No card tokens: delta is the archive-only shrink.
+  assert.equal(result.delta, -400);
+  assert.deepEqual(result.archived.map((l) => l.plan.foldId), ["f1"]);
+  assert.deepEqual(result.carded, []);
+  assert.deepEqual(result.landed.map((l) => l.plan.foldId), ["f1"]);
+});
+
+test("empty cardText writes no fold-card metadata; carded plans in the same batch still do", () => {
+  const mixed = foldBatchRecord([
+    { plan: plan("f1", ["a", "b"], "CARD") },
+    { plan: plan("f2", ["c", "d"], "") },
+  ]);
+  assert.equal(mixed.version, 2);
+  assert.deepEqual(mixed.folds, [
+    { foldId: "f1", firstEntryId: "a", entryIds: ["a", "b"], target: "fold:f1" },
+  ]);
+  const onlyArchived = foldBatchRecord([{ plan: plan("f3", ["e", "f"], "") }]);
+  assert.equal(onlyArchived.version, 2);
+  assert.deepEqual(onlyArchived.folds, []);
+});
+
+test("a mixed batch keeps whole-batch validation and per-plan card/archive drafts", () => {
+  const entries = work(["a", "b", "c", "d"], 100);
+  const ok = buildFoldLanding([plan("f1", ["a"], "CARD"), plan("f2", ["b", "c"], "")], entries, estimate);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.drafts, [
+    { type: "context_edit", targetId: "a", replacement: { content: [{ type: "text", text: "CARD" }] } },
+    { type: "context_edit", targetId: "b", replacement: null },
+    { type: "context_edit", targetId: "c", replacement: null },
+  ]);
+  // Delta = card(4) - removed(300).
+  assert.equal(ok.delta, 4 - 300);
+  assert.deepEqual(ok.carded.map((l) => l.plan.foldId), ["f1"]);
+  assert.deepEqual(ok.archived.map((l) => l.plan.foldId), ["f2"]);
+
+  // Archive-only plans still go through whole-batch validation: a stale
+  // span in the batch rejects everything, including the archive-only plan.
+  const broken = buildFoldLanding([plan("f1", ["a"], "CARD"), plan("f2", ["x"], "")], entries, estimate);
+  assert.equal(broken.ok, false);
+  assert.equal(broken.error, "span-missing");
+  assert.equal(broken.failedIndex, 1);
+  assert.deepEqual(broken.drafts, []);
+  assert.deepEqual(broken.landed, []);
+  assert.deepEqual(broken.carded, []);
+  assert.deepEqual(broken.archived, []);
+  assert.equal(broken.delta, 0);
+
+  // Overlap with a previously carded span is still rejected.
+  const overlap = validateFoldLanding([plan("f1", ["a", "b"]), plan("f2", ["b"], "")], entries);
+  assert.equal(overlap.ok, false);
+  assert.equal(overlap.error, "batch-overlap");
+  assert.equal(overlap.failedIndex, 1);
+});
+
 test("a rejected batch produces no drafts and no landed plans (no side effects)", () => {
   const entries = work(["a", "b", "c", "d"]);
   const result = buildFoldLanding(

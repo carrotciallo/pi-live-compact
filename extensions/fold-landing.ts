@@ -12,6 +12,11 @@
 // every plan's full entry-id span must still be present, contiguous, in
 // order, and the batch must be pairwise non-overlapping. If any plan
 // fails, nothing lands.
+//
+// An empty `cardText` marks a plan as archive-only: the whole span is
+// omitted (every entry gets `replacement: null`), no card is written on
+// the first entry, and the plan carries no fold-card metadata. Other
+// plans in the same batch keep their card; validation is unchanged.
 
 export interface FoldPlanLike {
   foldId: string;
@@ -104,6 +109,8 @@ export interface LandingEdit {
 //   { foldId, firstEntryId, entryIds, target }
 //
 // Both shapes are accepted on read; only the batch shape is written.
+// Plans with an empty `cardText` (archive-only) have no card and write
+// no metadata record.
 
 export const FOLD_RECORD_TYPE = "spine-fold";
 
@@ -145,12 +152,14 @@ const cleanRecord = (raw: unknown): FoldRecord | null => {
 export function foldBatchRecord<T extends FoldPlanLike>(landed: readonly { plan: T }[]): FoldRecordBatch {
   return {
     version: 2,
-    folds: landed.map(({ plan }) => ({
-      foldId: plan.foldId,
-      firstEntryId: plan.entryIds[0],
-      entryIds: [...plan.entryIds],
-      target: plan.target,
-    })),
+    folds: landed
+      .filter(({ plan }) => plan.cardText.length > 0)
+      .map(({ plan }) => ({
+        foldId: plan.foldId,
+        firstEntryId: plan.entryIds[0],
+        entryIds: [...plan.entryIds],
+        target: plan.target,
+      })),
   };
 }
 
@@ -219,6 +228,10 @@ export interface LandingDraftResult<T extends FoldPlanLike> {
   drafts: LandingEdit[];
   landed: ValidatedLanding<T>[];
   delta: number;
+  /** Plans in `landed` with a card to write (`cardText` non-empty). */
+  carded: ValidatedLanding<T>[];
+  /** Plans in `landed` with an empty `cardText` (archive-only, no card). */
+  archived: ValidatedLanding<T>[];
 }
 
 /**
@@ -226,6 +239,11 @@ export interface LandingDraftResult<T extends FoldPlanLike> {
  * batch validates; otherwise empty drafts with the failure reason. Pure:
  * the caller applies foldCards / appendEntry / onFoldCommitted only
  * when ok, so a rejected batch has no side effects at all.
+ *
+ * A plan with an empty `cardText` is archive-only: every entry in its
+ * span gets `replacement: null` (no card on the first entry), it adds no
+ * card tokens to `delta`, and it appears in `archived` rather than
+ * `carded` so no fold-card map entry or metadata is written for it.
  */
 export function buildFoldLanding<T extends FoldPlanLike>(
   plans: readonly T[],
@@ -234,22 +252,37 @@ export function buildFoldLanding<T extends FoldPlanLike>(
 ): LandingDraftResult<T> {
   const validation = validateFoldLanding(plans, work);
   if (!validation.ok) {
-    return { ok: false, error: validation.error, failedIndex: validation.failedIndex, drafts: [], landed: [], delta: 0 };
+    return {
+      ok: false,
+      error: validation.error,
+      failedIndex: validation.failedIndex,
+      drafts: [],
+      landed: [],
+      carded: [],
+      archived: [],
+      delta: 0,
+    };
   }
   const drafts: LandingEdit[] = [];
+  const carded: ValidatedLanding<T>[] = [];
+  const archived: ValidatedLanding<T>[] = [];
   let delta = 0;
-  for (const { plan, at } of validation.landings) {
+  for (const landing of validation.landings) {
+    const { plan, at } = landing;
     const span = work.slice(at, at + plan.entryIds.length);
     const removed = span.reduce((sum, entry) => sum + (Number.isFinite(entry.tokens) ? entry.tokens : 0), 0);
-    const cardTokens = estimate(plan.cardText);
+    const hasCard = typeof plan.cardText === "string" && plan.cardText.length > 0;
+    const cardTokens = hasCard ? estimate(plan.cardText) : 0;
     delta += cardTokens - removed;
+    if (hasCard) carded.push(landing);
+    else archived.push(landing);
     drafts.push(
       ...span.map((entry, i) => (
-        i === 0
+        hasCard && i === 0
           ? { type: "context_edit" as const, targetId: entry.id, replacement: { content: [{ type: "text" as const, text: plan.cardText }] } }
           : { type: "context_edit" as const, targetId: entry.id, replacement: null }
       )),
     );
   }
-  return { ok: true, drafts, landed: validation.landings, delta };
+  return { ok: true, drafts, landed: validation.landings, carded, archived, delta };
 }
