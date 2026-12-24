@@ -16,6 +16,7 @@ import {
   closeSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
+import { readable } from "./structure-view.ts";
 import { estimateTokens, isCheckpointKind } from "./plan.ts";
 import {
   POLICY_PRIORS,
@@ -682,21 +683,12 @@ function directory(
     for (const match of body.matchAll(/\[shadow:(ingress|cut):([A-Za-z0-9_@.-]+)\]/g))
       inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
-    for (const line of [label, ...body.split("\n")]) {
-      // Split pathological single-line JSON at code-point boundaries.
-      let rest = line;
-      do {
-        let length = Math.min(6000, rest.length);
-        while (length > 512 && estimate(rest.slice(0, length)) > 1950) length = Math.floor(length / 2);
-        if (length < rest.length && /[\uD800-\uDBFF]/.test(rest[length - 1])) length--;
-        const part = rest.slice(0, length);
-        const cost = Math.max(1, Math.ceil(Buffer.byteLength(part) / 3));
-        if (size + cost > 2000) flush();
-        if (!size) anchor = cue(part.length > 20 ? part : body.slice(0, 160));
-        lines.push(part);
-        size += cost;
-        rest = rest.slice(length);
-      } while (rest.length);
+    for (const line of [label, ...readable(body, estimate).split("\n")]) {
+      const cost = Math.max(1, Math.ceil(Buffer.byteLength(line) / 3));
+      if (size + cost > 2000) flush();
+      if (!size) anchor = cue(line.length > 20 ? line : body.slice(0, 160));
+      lines.push(line);
+      size += cost;
     }
   }
   flush();
