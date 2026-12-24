@@ -119,6 +119,23 @@ import {
 } from "./plan.ts";
 import { piHybridSettings } from "./penro.ts";
 import { PenroController, VaultStore, offloadIngress } from "./penro-host.ts";
+import {
+  FOLD_RECORD_TYPE,
+  buildFoldLanding,
+  foldBatchRecord,
+  foldCardsFromBranch,
+} from "./fold-landing.ts";
+import {
+  appendOnlyMode,
+  appendOnlyReason,
+  adapter as routeAdapter,
+  guardSession,
+  noteProtectedMessages,
+  reportRoute,
+  type AppendOnlyMode,
+  type GuardSession,
+  type Route,
+} from "./route.ts";
 import { Type } from "typebox";
 import {
   createOfficialCompactionTracker,
@@ -213,7 +230,7 @@ interface TurnEndEvent {
 interface ContextEditDraft {
   type: "context_edit";
   targetId: string;
-  replacement: { content: [{ type: "text"; text: string }] } | null;
+  replacement: { content: { type: "text"; text: string }[] } | null;
 }
 
 interface PiExtensionAPI {
@@ -232,6 +249,11 @@ interface PiExtensionAPI {
       event: ToolResultEvent,
       ctx: PiContext,
     ) => Promise<{ content: PiContentBlock[] } | undefined>,
+  ): void;
+  // 1.2.4: route observation hooks (best effort; absent on older hosts).
+  on(
+    event: "before_provider_request" | "before_agent_start",
+    handler: (event: unknown, ctx: PiContext) => void,
   ): void;
   appendEntry?: (customType: string, data?: unknown) => void;
   registerTool(tool: {
@@ -370,6 +392,114 @@ function toSpanEntries(projected: readonly ProjectedEntry[]): SpanEntry[] {
 // upstream index.js (requestHeader / requestContext / listProviders).
 // Registry rows are grouped per provider, each carrying its models, so
 // a model-level URL wins over the provider-level one (1.1.6, #45).
+
+// 1.2.4 (#139): the proxy cache guard. A local address that is really a
+// proxy in front of a cloud model reports cache counters in its usage;
+// seeing one on a non-interrupted assistant message turns the route's
+// cache economics on (projected drain and the turn-end gain floor).
+// The cursor lives per session so resumed transcripts keep the evidence.
+// WeakMap keys must be objects: key by the live ctx (one per session run)
+// so a string route key can never be passed in by accident.
+const cacheObservations = new WeakMap<object, number | true>();
+function observedCache(session: object, events: readonly any[] | undefined): boolean {
+  if (!session || (typeof session !== "object" && typeof session !== "function")) return false;
+  if (events?.some((m) => (m?.role === "assistant" || m?.message?.role === "assistant"))) {
+    // Also accept Pi content items and session entries with a wrapped message.
+  }
+  const list = (events ?? []).map((m: any) => (m?.message ? m.message : m));
+  const seen = cacheObservations.get(session) ?? 0;
+  if (seen === true) return true;
+  for (let i = seen <= list.length ? seen : 0; i < list.length; i += 1) {
+    const message = list[i];
+    if (message?.role !== "assistant") continue;
+    const usage = (message as any)?.usage;
+    if (usage?.interrupted === true) continue;
+    const read = usage?.cacheReadTokens ?? usage?.cacheRead;
+    const write = usage?.cacheWriteTokens ?? usage?.cacheWrite;
+    if ([read, write].some((n) => Number.isSafeInteger(n) && n > 0)) {
+      cacheObservations.set(session, true);
+      return true;
+    }
+  }
+  cacheObservations.set(session, list.length);
+  return false;
+}
+
+// 1.2.3 (#133): the turn-end batch net-gain floor (SPINE_TURN_END_MIN_GAIN,
+// default 0 = off). Pi has no host pressure line, so the window limit is
+// mirrored from Pi's live capacity: thresholdRatio 0.8, headroom 65536,
+// output reservation from the model's maxTokens, bounded by BIG_GATE — the
+// same shape as upstream's turnEndGainFloor, and it returns 0 whenever the
+// capacity is unknown so a possibly-useful cut is never delayed.
+const TURN_END_THRESHOLD_RATIO = 0.8;
+const TURN_END_HEADROOM_TOKENS = 65536;
+const TURN_END_OUTPUT_RESERVE = 8192;
+function resolveTurnEndMinGain(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.SPINE_TURN_END_MIN_GAIN;
+  if (raw === undefined || raw.trim() === "") return 0;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+function turnEndGainFloor(
+  configured: number,
+  capacity: { contextWindow?: number; maxTokens?: number },
+  total: number,
+  growth: number,
+): number {
+  if (!Number.isSafeInteger(configured) || configured <= 0) return 0;
+  const window = capacity.contextWindow;
+  if (!Number.isSafeInteger(window) || (window as number) <= 0) return 0;
+  const reserve = capacity.maxTokens;
+  const safeReserve = Number.isSafeInteger(reserve) && (reserve as number) >= 0
+    ? Math.min(reserve as number, TURN_END_OUTPUT_RESERVE)
+    : TURN_END_OUTPUT_RESERVE;
+  const limit = Math.floor(Math.min(
+    (window as number) * TURN_END_THRESHOLD_RATIO,
+    (window as number) - safeReserve - TURN_END_HEADROOM_TOKENS,
+    BIG_GATE,
+  ));
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  return total + Math.max(growth, configured) < limit ? configured : 0;
+}
+
+interface DrainNote {
+  kind: "cut";
+  saved: number;
+  afterPrefix?: number;
+}
+
+// Upstream shadow.js drainRewrite: only the first cut's suffix pays the
+// rewrite, less what the following cuts in the batch save.
+function drainRewrite(notes: readonly DrainNote[]): number {
+  const cuts = notes.filter((note) => note?.kind === "cut" && note.saved > 0);
+  if (cuts.length === 0) return 0;
+  const later = cuts.slice(1).reduce((sum, note) => sum + (note.saved || 0), 0);
+  return Math.max(0, (cuts[0].afterPrefix || 0) - later);
+}
+
+// Upstream index.js projectedDrain: price a batch of cuts against one
+// total. At admission the actual first card replaces the planner's quote.
+function projectedDrain(total: number, chunk: { tokens: number; prefix: number }, saved: number, following: readonly DrainNote[]) {
+  const notes: DrainNote[] = [
+    { kind: "cut", saved, afterPrefix: Math.max(0, total - saved - chunk.prefix) },
+    ...following,
+  ];
+  return {
+    plannedCuts: notes.length,
+    estimatedSaved: notes.reduce((sum, note) => sum + note.saved, 0),
+    estimatedRewrite: drainRewrite(notes),
+  };
+}
+
+// Upstream index.js lowGainBatch: the batch is small AND costs more to
+// rewrite than it saves; otherwise scheduling it is still a net win.
+function lowGainBatch(batch: { estimatedSaved: number; estimatedRewrite: number }, floor: number): boolean {
+  return batch.estimatedSaved < floor && batch.estimatedRewrite > batch.estimatedSaved;
+}
+
+// 1.2.4 route settings. Pi has no host config, so the environment feeds
+// SPINE_ENGINE_MODE (alias read by plan.ts resolveEngine) and
+// SPINE_APPEND_ONLY_GUARD (auto | on | off — see route.ts).
 function engineFor(ctx: PiContext): EngineResolution {
   let provider = "";
   let baseURL = "";
@@ -397,6 +527,9 @@ function engineFor(ctx: PiContext): EngineResolution {
     // Resolution must never break a turn; fall through to the fallback.
   }
   if (!baseURL) baseURL = fallbackProviderURL(provider);
+  // 1.2.4 (#139): an explicit local route must still surface its source
+  // (address vs provider) so the proxy cache guard only fires on one.
+  // resolveEngine reads SPINE_ENGINE_MODE as a fallback alias.
   return resolveEngine({ provider, baseURL, env: process.env });
 }
 
@@ -411,6 +544,10 @@ export default function liveCompact(pi: PiExtensionAPI) {
   // Cooldown tracker: restored official compactions only prime the
   // baseline; each live one yields exactly one pass (PORTING.md #27).
   let compactionTracker = createOfficialCompactionTracker();
+  // 1.2.4 append-only guard: the route the guard last saw and whether it
+  // is in force (see guardFor below).
+  let guardReason: string | null = null;
+  let guardGeneration = 0;
 
   // Archive of cut tool-result originals, served by spine_recall.
   const store = new RecallStore();
@@ -420,6 +557,21 @@ export default function liveCompact(pi: PiExtensionAPI) {
   const vault = new VaultStore();
   const foldCards = new Map<string, string>();
   let penro: PenroController | null = null;
+  // Persist one batch record for a validated landing. Returns false (and
+  // writes nothing) when no appendEntry is available or the write throws:
+  // the landing block treats that as a failed commit and lands nothing.
+  const persistFoldMetadata = (
+    api: PiExtensionAPI,
+    landed: readonly { plan: { foldId: string; target: string; entryIds: string[]; cardText: string } }[],
+  ): boolean => {
+    if (typeof api.appendEntry !== "function") return false;
+    try {
+      api.appendEntry(FOLD_RECORD_TYPE, foldBatchRecord(landed));
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const bindStore = (ctx: PiContext) => {
     try {
       store.bind(ctx?.sessionManager?.getSessionFile?.());
@@ -448,6 +600,84 @@ export default function liveCompact(pi: PiExtensionAPI) {
     }
     return penro;
   };
+  // 1.2.4 append-only reasoning guard (route.ts, upstream penro-route.js).
+  // Only structured assistant items count: quoted tool output and plain
+  // reasoning text never raise it. The guard pauses local cuts and stage
+  // folds; recall (spine_recall / live_compact_context read/find) and
+  // ingress keep working, matching upstream's guard scope.
+  //
+  // Pi has no request header object: the live route is ctx.model (its
+  // provider, id and api id) plus whatever route the host announced for
+  // the prepared request (before_provider_request / before_agent_start).
+  // The surface is the session projection — every message the model would
+  // see, in order.
+  const preparedRoutes = new Map<string, Route>();
+  const routeKey = (ctx: PiContext): string => {
+    try {
+      return String(ctx?.sessionManager?.getSessionFile?.() ?? ctx?.sessionManager?.getSessionId?.() ?? "");
+    } catch {
+      return "";
+    }
+  };
+  const routeOf = (ctx: PiContext): Route => ({
+    provider: typeof ctx?.model?.provider === "string" ? ctx.model.provider : undefined,
+    model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
+    api: routeAdapter(ctx?.model),
+  });
+  const guardSessionFor = (ctx: PiContext, projected: readonly ProjectedEntry[]): GuardSession =>
+    guardSession(routeKey(ctx), () => projected as any, () => guardGeneration, {
+      api: routeAdapter(ctx?.model),
+    });
+  const contextMessages = (projected: readonly ProjectedEntry[]): any[] => {
+    const all: any[] = [];
+    for (const item of projected) {
+      for (const message of item?.messages ?? []) all.push(message);
+    }
+    return all;
+  };
+  const guardFor = (ctx: PiContext, projected: readonly ProjectedEntry[], prepared?: Route): boolean => {
+    const key = routeKey(ctx);
+    const live = routeOf(ctx);
+    const announced = prepared ?? preparedRoutes.get(key);
+    // The prepared provider payload is authoritative for the request
+    // being built (upstream: agent-loop request options beat the durable
+    // header); the live model fills in what the payload did not state.
+    const options: Route = announced
+      ? { ...live, ...announced }
+      : live;
+    const session = guardSessionFor(ctx, projected);
+    const switched = options.model !== live.model || options.provider !== live.provider;
+    if (switched) guardGeneration += 1;
+    const route = { ...options, api: options.api ?? live.api };
+    // A prepared request builds its guarded route first: report and note
+    // protection before asking (upstream appends the request options and
+    // tests options.messages.some(protectedMessage) inside the reason).
+    reportRoute(session, route);
+    noteProtectedMessages(session, contextMessages(projected));
+    const reason = appendOnlyReason(session, appendOnlyMode(undefined));
+    if (reason) penro?.invalidateGrant();
+    if ((guardReason ?? null) !== (reason ?? null)) {
+      guardReason = reason ?? null;
+      guardGeneration += 1;
+    }
+    return !!reason;
+  };
+  const appendOnlyBlock = (ctx: PiContext, projected: readonly ProjectedEntry[]): boolean => guardFor(ctx, projected);
+  const onRoutePrepared = (event: unknown, ctx: PiContext): void => {
+    // The payload/event shape is host-defined: read only recognizable
+    // route fields, never prompt text.
+    const payload = (event as any)?.payload ?? (event as any)?.headers ?? event;
+    const inner = payload && typeof payload === "object" ? (payload as any) : undefined;
+    const live = routeOf(ctx);
+    const provider = typeof inner?.provider === "string" ? inner.provider : live.provider;
+    const modelId = typeof inner?.model === "string" ? inner.model
+      : inner?.model && typeof inner.model === "object" && typeof inner.model.id === "string" ? inner.model.id
+      : live.model;
+    const api = typeof inner?.api === "string" ? inner.api
+      : inner?.api && typeof inner.api === "object" && typeof inner.api.id === "string" ? inner.api.id
+      : live.api;
+    if (provider || modelId || api) preparedRoutes.set(routeKey(ctx), { provider, model: modelId, api });
+  };
   const compactionIdsOf = (projected: readonly ProjectedEntry[]): Set<string> =>
     new Set(
       projected
@@ -468,14 +698,20 @@ export default function liveCompact(pi: PiExtensionAPI) {
     compactionTracker = createOfficialCompactionTracker();
     penro = null;
     foldCards.clear();
+    guardReason = null;
+    guardGeneration = 0;
+    preparedRoutes.delete(routeKey(ctx));
     bindStore(ctx);
     try {
-      for (const entry of ctx?.sessionManager?.getBranch?.() ?? []) {
-        if (entry?.type !== "custom" || entry?.customType !== "spine-fold") continue;
-        const data = entry.data as { foldId?: unknown; firstEntryId?: unknown } | undefined;
-        if (typeof data?.foldId === "string" && typeof data?.firstEntryId === "string") {
-          foldCards.set(data.firstEntryId, data.foldId);
-        }
+      // Rebuild the fold-card map from the session's spine-fold records
+      // (batch and legacy shapes), but only for cards actually projected
+      // with the matching [shadow:fold:<id>] pointer — a record whose
+      // card is gone never resurrects a phantom card.
+      for (const [firstEntryId, foldId] of foldCardsFromBranch(
+        ctx?.sessionManager?.getBranch?.() ?? [],
+        toSpanEntries(projectionOf(ctx)),
+      )) {
+        foldCards.set(firstEntryId, foldId);
       }
     } catch {
       // Fold recognition degrades to in-memory only, never a crash.
@@ -536,9 +772,15 @@ export default function liveCompact(pi: PiExtensionAPI) {
     }),
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       bindStore(ctx);
-      const controller = ensurePenro(ctx);
       const projected = projectionOf(ctx);
+      const controller = ensurePenro(ctx);
       const entries = toSpanEntries(projected);
+      // 1.2.4 append-only guard: a folded span would rewrite the signed
+      // or encrypted reasoning prefix, so fold is refused while it holds
+      // (read and find keep working).
+      if ((params?.action === "fold" || params?.action === "replace") && appendOnlyBlock(ctx, projected)) {
+        throw Error("Append-only reasoning guard: fold is paused for this signed or encrypted route");
+      }
       const result = await controller.execute(params ?? {}, entries, { toolCallId }, compactionIdsOf(projected));
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -578,6 +820,22 @@ export default function liveCompact(pi: PiExtensionAPI) {
   // <live_compact_notice> invitation (upstream appends it to the
   // request inside its llm stream wrap; Pi's context boundary is the
   // same point).
+  // 1.2.4 route observation: the prepared provider request carries the
+  // model route (upstream's requestHeader). Pi announces it through the
+  // before_provider_request / before_provider_headers hooks, and the
+  // before_agent_start hook marks a new run's first request.
+  const observePrepared: (event: unknown, ctx: PiContext) => void = (event, ctx) => {
+    if (process.env.SPINE_STAND_DOWN === "1") return;
+    onRoutePrepared(event, ctx);
+    const projected = projectionOf(ctx);
+    if (projected.length > 0) guardFor(ctx, projected);
+  };
+  try {
+    pi.on("before_provider_request" as any, observePrepared as any);
+    pi.on("before_agent_start" as any, observePrepared as any);
+  } catch {
+    // Older hosts without the hooks: the guard still sees the live model.
+  }
   pi.on("context", async (event, ctx) => {
     if (process.env.SPINE_STAND_DOWN === "1") return;
     bindStore(ctx);
@@ -585,6 +843,10 @@ export default function liveCompact(pi: PiExtensionAPI) {
     const projected = projectionOf(ctx);
     if (projected.length === 0) return;
     const entries = toSpanEntries(projected);
+    // 1.2.4: the live request carries the session's assistant usage and
+    // structured reasoning blocks; collect both from the projection and
+    // the event messages (whichever has them) before the guard runs.
+    observedCache(ctx, [...contextMessages(projected), ...(event.messages ?? [])]);
     const usage = ctx.getContextUsage?.();
     const latest = typeof usage?.tokens === "number" ? usage.tokens : 0;
     const messages = event.messages ?? [];
@@ -597,6 +859,9 @@ export default function liveCompact(pi: PiExtensionAPI) {
       }
     }
     controller.observe(entries, latest, lastOutput);
+    // 1.2.4 append-only guard: a signed or encrypted reasoning prefix
+    // pauses the stage-fold notice (read/find and ingress stay live).
+    if (appendOnlyBlock(ctx, projected)) return;
     if (!piHybridSettings().stageFold) return;
     const notice = controller.notice(entries, compactionIdsOf(projected));
     if (!notice) return;
@@ -615,13 +880,23 @@ export default function liveCompact(pi: PiExtensionAPI) {
     const hybrid = piHybridSettings();
     const penroCtl = ensurePenro(ctx);
     const usage = ctx.getContextUsage?.();
-    const projected = event.context?.contextEntries ?? [];
+    // Pi's live surface is the session projection; the event may carry the
+    // same entries explicitly (tests, older hosts).
+    const projected = event.context?.contextEntries ?? projectionOf(ctx);
     let work = toSpanEntries(projected);
     const hostTotal = typeof usage?.tokens === "number" ? usage.tokens : work.reduce((sum, e) => sum + e.tokens, 0);
     const settleTurnBaseline = () => {
       turnBase = hostTotal;
       maxTurnGrowth = 0;
     };
+    // 1.2.4 append-only guard: while the route or its surface carries a
+    // signed or encrypted reasoning prefix, the turn stands down before
+    // any cut or fold landing — recall and ingress stay live. It lands
+    // regardless of the other gates, matching the original's finishTurn.
+    if (appendOnlyBlock(ctx, projected)) {
+      if (!(Array.isArray(event.toolResults) && event.toolResults.length > 0)) settleTurnBaseline();
+      return;
+    }
     // 1.1.20: a turn_end still carrying tool results is a step boundary
     // inside a run — upstream's pre-step point. Mid-run passes never
     // settle the turn baseline or the growth tracker; those belong to
@@ -635,40 +910,40 @@ export default function liveCompact(pi: PiExtensionAPI) {
     if (penroCtl.pendingFold) {
       const plans = penroCtl.pendingFold;
       penroCtl.pendingFold = null;
-      const drafts: ContextEditDraft[] = [];
-      const landedPlans: typeof plans = [];
-      let delta = 0;
-      for (const plan of plans) {
-        const at = work.findIndex((entry) => entry.id === plan.entryIds[0]);
-        if (at < 0) continue;
-        const span = work.slice(at, at + plan.entryIds.length);
-        if (span.some((entry, i) => entry.id !== plan.entryIds[i])) continue;
-        const removed = span.reduce((sum, entry) => sum + entry.tokens, 0);
-        const cardTokens = estimateTokens(plan.cardText);
-        delta += cardTokens - removed;
-        drafts.push(...span.map((entry, i) => (
-          i === 0
-            ? { type: "context_edit" as const, targetId: entry.id, replacement: { content: [{ type: "text" as const, text: plan.cardText }] } }
-            : { type: "context_edit" as const, targetId: entry.id, replacement: null }
-        )));
-        foldCards.set(plan.entryIds[0], plan.foldId);
+      // Notification must never decide the landing: a host ui that throws
+      // still leaves the validated batch to land.
+      const notifyText = (message: string, level: string) => {
         try {
-          pi.appendEntry?.("spine-fold", {
-            foldId: plan.foldId,
-            firstEntryId: plan.entryIds[0],
-            entryIds: plan.entryIds,
-            target: plan.target,
-          });
+          ctx.ui?.notify?.(message, level);
         } catch {
-          // The in-memory fold-card set still serves this process.
+          // Notification failure is isolated from the fold.
         }
-        landedPlans.push(plan);
-      }
-      if (landedPlans.length > 0) {
-        penroCtl.onFoldCommitted(landedPlans, delta);
-        ctx.ui?.notify?.(`spine fold x${landedPlans.length} total=${hostTotal} -> ${Math.max(0, hostTotal + delta)}`, "info");
-        if (!midRun) settleTurnBaseline();
-        return { entries: drafts };
+      };
+      // Re-validate the WHOLE batch before any side effect (foldCards,
+      // appendEntry, onFoldCommitted): every plan's full span, id order
+      // and batch-wide non-overlap. Any failure lands nothing.
+      const landing = buildFoldLanding(plans, work, estimateTokens);
+      if (!landing.ok) {
+        notifyText(`spine fold skipped (${landing.error ?? "invalid"} at plan ${landing.failedIndex ?? 0})`, "warning");
+      } else if (landing.landed.length > 0) {
+        // Persist the batch record BEFORE the drafts are returned: a
+        // write failure stops the commit, so the surface never carries a
+        // card the session file does not record (and onFoldCommitted is
+        // never told about a fold that did not land).
+        const persisted = persistFoldMetadata(pi, landing.landed);
+        if (!persisted) {
+          notifyText("spine fold metadata write failed; landing skipped", "warning");
+        } else {
+          const drafts: ContextEditDraft[] = landing.drafts;
+          const landedPlans = landing.landed.map((entry) => entry.plan);
+          for (const { plan } of landing.landed) {
+            foldCards.set(plan.entryIds[0], plan.foldId);
+          }
+          penroCtl.onFoldCommitted(landedPlans, landing.delta);
+          if (!midRun) settleTurnBaseline();
+          notifyText(`spine fold x${landedPlans.length} total=${hostTotal} -> ${Math.max(0, hostTotal + landing.delta)}`, "info");
+          return { entries: drafts };
+        }
       }
     }
     if (hostTotal >= BIG_GATE) {
@@ -797,7 +1072,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
       const assembled = assembleCard(work, chunk, hostTotal, true);
       if (!assembled) return;
       if (midTurnSkipReason(chunk, hostTotal, assembled.cardTokens, spent)) return;
-      for (const item of assembled.recallItems) store.put(item);
+      if (!assembled.recallItems.every(item => store.put(item))) return;
       budget.after = Math.max(0, hostTotal - chunk.tokens + assembled.cardTokens);
       budget.charges.push({ step, rewrite: Math.max(0, budget.after - chunk.prefix) });
       // 1.2.0: Penro rent retirement for the local prune.
@@ -817,16 +1092,62 @@ export default function liveCompact(pi: PiExtensionAPI) {
       settleTurnBaseline();
       return;
     }
-    const { engine } = engineFor(ctx);
+    const resolved = engineFor(ctx);
+    const engine = resolved.engine;
     const growth = Math.max(0, hostTotal - (turnBase ?? hostTotal));
     maxTurnGrowth = Math.max(maxTurnGrowth, growth);
+    // 1.2.4 (#139): a local address that is really a proxy reports cache
+    // counters in an assistant message's usage; that evidence turns the
+    // route's cache economics on — projected drain and the gain floor are
+    // then measured like cloud. Explicit local (SPINE_ENGINE_MODE=local,
+    // source env) stays urgent-line only. The evidence is re-read from the
+    // context messages (Pi's live assistant messages) and remembered per
+    // session so resumed transcripts keep it.
+    const local = resolved.engine === "local";
+    const proxy = local && resolved.source === "address" && observedCache(ctx, contextMessages(projected));
+    const urgentLocal = local && hostTotal >= URGENT_TOKENS && hostTotal > KEEP_ROUND_TOKENS;
     // 1.1.16 (#80): projected drain stays a cloud-route behaviour, but
     // the urgent line now drains on every route — a local route drains
     // once the total reaches URGENT_TOKENS (and is past the keep rail).
+    // A proxy local route measures like cloud (projected drain too).
     const projectedOver = maxTurnGrowth > 0 && hostTotal + maxTurnGrowth > KEEP_ROUND_TOKENS;
-    const drain = engine === "local"
-      ? hostTotal >= URGENT_TOKENS && hostTotal > KEEP_ROUND_TOKENS
+    const drain = local
+      ? urgentLocal || (proxy && projectedOver)
       : projectedOver || hostTotal >= URGENT_TOKENS;
+    // 1.2.3 (#133): the turn-end batch net-gain floor (mid-turn passes
+    // have their own cost gate, so the floor applies to the turn end
+    // only). The first pass of the batch carries it; later passes of the
+    // same accepted batch amortize the suffix and are not vetoed again.
+    const configuredTurnEndMinGain = resolveTurnEndMinGain(process.env);
+    const effectiveTurnEndMinGain = configuredTurnEndMinGain > 0
+      ? turnEndGainFloor(configuredTurnEndMinGain, {
+          contextWindow: ctx?.model?.contextWindow ?? usage?.contextWindow,
+          maxTokens: ctx?.model?.maxTokens,
+        }, hostTotal, maxTurnGrowth)
+      : 0;
+    // Upstream prices a batch by counting the legal cuts a drain would
+    // make after the opening cut: the first card's suffix what stays
+    // right of the opening span. The estimate quotes the opening cut.
+    const planBatch = (opening: SpanEntry[], chunk: Chunk, cardTokens: number): DrainNote[] => {
+      const saved = chunk.tokens - cardTokens;
+      const following: DrainNote[] = [];
+      let total = hostTotal - saved;
+      let temp = [...work.slice(0, chunk.start), { id: opening[0].id, role: "assistant", text: "", tokens: cardTokens, toolCalls: [], toolResultFor: null, isError: false, turn: opening[0].turn ?? null, call: null, backgroundStart: false, seq: opening[0].seq } as SpanEntry, ...work.slice(chunk.end + 1)];
+      let keepCard = 1;
+      while (keepCard < 8) {
+        if (!drain || total <= KEEP_ROUND_TOKENS) break;
+        const next = selectNewestChunk(temp, { engine, totalTokens: total, drain: true });
+        if (!next) break;
+        const estimate = estimateTokens(next.card.text);
+        if (!(estimate > 0) || estimate >= next.tokens) break;
+        const nextSaved = next.tokens - estimate;
+        following.push({ kind: "cut", saved: nextSaved });
+        total -= nextSaved;
+        temp = [...temp.slice(0, next.start), { ...temp[next.start], text: next.card.text, tokens: estimate, toolCalls: [], toolResultFor: null }, ...temp.slice(next.end + 1)];
+        keepCard += 1;
+      }
+      return following;
+    };
 
     let simTotal = hostTotal;
     const drafts: ContextEditDraft[] = [];
@@ -840,7 +1161,22 @@ export default function liveCompact(pi: PiExtensionAPI) {
       const assembled = assembleCard(work, chunk, simTotal, drain);
       if (!assembled) break;
       const { span, cardText, cardTokens, recallItems } = assembled;
-      for (const item of recallItems) store.put(item);
+      // 1.2.3 (#133): the first pass of a turn-end batch is postponed when
+      // the whole batch is small AND costs more to rewrite than it saves.
+      // A later span (pass >= 1) is the amortizing part of an accepted
+      // batch and is never vetoed again.
+      if (!midRun && pass === 0 && effectiveTurnEndMinGain > 0) {
+        const saved = chunk.tokens - cardTokens;
+        if (Number.isSafeInteger(cardTokens) && cardTokens > 0 && saved > 0) {
+          const following = drain ? planBatch(span, chunk, cardTokens) : [];
+          const batch = projectedDrain(hostTotal, chunk, saved, following);
+          if (lowGainBatch(batch, effectiveTurnEndMinGain)) {
+            turnBase = hostTotal;
+            return;
+          }
+        }
+      }
+      if (!recallItems.every(item => store.put(item))) break;
       drafts.push(...draftsFor(span, cardText));
       const cardEntry: SpanEntry = {
         id: span[0].id,
