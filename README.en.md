@@ -5,11 +5,13 @@
 Live Compact means compacting as you go — while the session is still alive,
 not after the window has filled up.
 
-This is a faithful port of
+This is a port of
 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)
 (MerkyorLynn, MIT) to the Pi coding agent: the principles, thresholds and the
-card algorithm match upstream 1.2.1, and the host-mechanism differences are
-listed one by one in [PORTING.md](./PORTING.md).
+card algorithm track upstream 1.3.0 (DSH 1.3.0, the same Penro Loop v1.2.0
+lineage), **but this is not a line-for-line clone** — Pi has no DSH shadow
+directory, official compaction engine or settings surface. The host-mechanism
+differences are listed one by one in [PORTING.md](./PORTING.md).
 
 Pi's built-in compaction works like DSH's stock behaviour: pile up to a
 threshold, then call the model once for a big summarisation. This extension
@@ -21,7 +23,7 @@ extractive card, and the cut only goes ahead when the card can prove that no
 hard line was lost. Spans whose prose share is too high are not cut and are
 left to Pi's built-in compaction — the same routing as upstream's wait-80.
 
-Semantics at 1.2.1 (synced with upstream):
+Semantics at 1.3.0 (synced with upstream):
 
 - **Two engine modes**, resolved from the endpoint: a `strata` provider, or a
   loopback / LAN / Tailscale-range address, counts as **local** (cuts as
@@ -198,7 +200,7 @@ Semantics at 1.2.1 (synced with upstream):
   the recall ref (the entry id). A model that still needs the original calls
   the tool instead of re-reading the source file. (Upstream covers this with
   the host's shadow search; Pi has none, so the port supplies the tool.)
-- **Three-layer hybrid with Penro Loop** (1.2.0/1.2.1): two more layers sit
+- **Three-layer hybrid with Penro Loop** (1.2.0–1.3.0): two more layers sit
   on top of the local cut, all driven by Penro's cache-economics policy
   (per-model price cards, cache-write multipliers and online-estimated
   reuse horizons / summary costs, deciding by expected value).
@@ -229,6 +231,54 @@ Semantics at 1.2.1 (synced with upstream):
   tunes folding. When a later local cut summarizes an ingress preview,
   the card carries its pointer onward (a `[shadow:cut:<id>]` line), so
   the original stays reachable.
+- **Fold semantics aligned with 1.3.0**: stage folding accepts `text: null` —
+  the span's original is archived first and no card is emitted, i.e. a delete
+  of an obsolete summary; when two non-adjacent pure summaries are merged, the
+  intervening work groups and originals stay on the surface instead of being
+  swallowed. Under `latest` and `experimental`, a batch merging several pure
+  summaries is priced on the **joint** net saving of the whole batch
+  (`paper-v1` still checks each change separately). `override` (a single
+  summary may be rewritten in place even when it does not shrink) and
+  `correction` are open to `experimental` only, one summary at a time, and
+  never both.
+- **Experimental append-only correction**: under `experimental` the
+  `live_compact_context` `changes` may carry `correction: true` — a factual
+  correction is **appended** to the tail of one summary, the original stays
+  untouched and no replacement is landed. The tool keeps the original and
+  archives the correction; the host appends `Correction to <id>: <text>` to
+  the tail of the tool result (taken once on the Pi side via the controller's
+  `takeCorrection()`). A pending correction is cancelled by a new user turn,
+  a preset switch or an official compaction.
+- **Fold catalog and index**: `fold:index` lists the folded stages in current
+  visible order (historical archives marked), each with a `fold:<id>:catalog`
+  link; `fold:<id>:catalog` is the layered directory document and still pages
+  back to the originals by `#L` line ranges. The directory inlines up to 800
+  tokens, then degrades to a pointer.
+- **Stats and economics**: `/live-compact` is the in-session control surface —
+  `status | stats | economics | freeze | unfreeze | preset latest|paper-v1|experimental`
+  (`preset` also accepts the `vnext` alias). `/live-compact stats --review`
+  reports the batches whose suffix rewrite is large. `freeze`/`unfreeze` pauses and
+  resumes cutting, `status` reports the current state; both state and preset
+  persist with the session. With `SPINE_OBSERVE_CUTS=1`, the model usage
+  around each cut batch is recorded to the sidecar
+  `<session>.economics.jsonl` (batch kind, cut count, `saved`/`rewrite`
+  estimates and numeric usage; no messages, model or prices), and `economics`
+  derives cache hit rates, break-even call counts and the projected net under
+  assumed prices; it accepts `--prices=input,read,write,output`,
+  `--calls=1..1000000` and `--json`. Nothing is written without
+  `SPINE_OBSERVE_CUTS=1`.
+- **Host differences** (where this is *not* DSH, and does not pretend to be):
+  DSH writes its controls to `controls-<hash>.json` in the shadow directory
+  and its cut usage to `spine-cut-usage.jsonl`; Pi has no shadow directory, so
+  a control change becomes **one `spine-controls` custom entry on the branch**
+  (older branches keep the controls they were written with, history is never
+  rewritten, and a failed write leaves the running state unchanged), and the
+  economics rows go to a session sidecar. Pi also has no DSH Web composer
+  capsule / floating panel and no `dsh-live-compact` `stats`/`economics`/
+  `repair-v4` global CLI (the in-session `/live-compact stats|economics` cover
+  the session statistics and economics view). These are host surfaces that do
+  not exist in Pi rather than behavioural drift; each is recorded in PORTING.md
+  #68–#71.
 
 One natural improvement over upstream: Pi session files are append-only and
 the cut entries stay on record, so upstream's append-only plaintext shadow
@@ -273,6 +323,11 @@ Same names and meanings as upstream:
 | `SPINE_INGRESS_MIN_TOKENS` | `0` | Extra floor (tokens) for ingress offload; 0 means fully dynamic Penro calculation (1.2.0) |
 | `SPINE_STAGE_FOLD` | unset (on) | Set to `0` to disable stage folding (the notice and the fold action) (1.2.0) |
 | `SPINE_FOLD_CONSERVATISM` | `auto` | Fold conservatism: `auto` / `light` / `standard` or a positive multiplier (1.2.0) |
+| `SPINE_PENRO_PRESET` | `latest` | Policy preset: `latest` (alias `vnext`), `paper-v1` (fixed λ=1), `experimental` (archive-feedback decay; `override:true` and `correction:true` are available only here, one summary per change). Switching reconfigures the policy and drops any pending correction. |
+| `SPINE_ENGINE_MODE` | unset | Fallback name for `SPINE_ENGINE`; the latter wins when both are set. |
+| `SPINE_TURN_END_MIN_GAIN` | `0` | When there is enough headroom, postpone a turn-end batch whose net saving is below this token value and whose rewrite costs more than it saves. |
+| `SPINE_APPEND_ONLY_GUARD` | `auto` | `on` forces cuts and folds to pause, `off` disables the guard; `auto` decides from the route and reasoning blocks. |
+| `SPINE_OBSERVE_CUTS` | unset (off) | When set to `1`, record the model usage adjacent to each cut batch to the session's `<session>.economics.jsonl` for `/live-compact economics` (1.2.3) |
 
 `SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` were adopted as environment variables
 upstream in 1.0.9; the Pi port keeps the same names and defaults while
@@ -286,7 +341,7 @@ below 48K, and spans above 650K are out of the small cuts' scope
 ## Tests
 
 ```sh
-npm test   # node --test, 155 cases covering the card builder, engine resolution, span selection, the recall archive, cooldown and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
+npm test   # node --test, 270+ cases covering the card builder, engine resolution, span selection, the recall archive, cooldown, Penro folding and handler wiring (handler cases need a resolvable "typebox" in node_modules — link Pi's bundled copy on a Pi machine)
 ```
 
 ## License and origin

@@ -5,7 +5,8 @@
 Live Compact 就是边做边压。活着的时候就压，不等窗口堆满。
 
 这是 [dsh-live-compact](https://github.com/MerkyorLynn/dsh-live-compact)（MerkyorLynn，MIT）
-到 Pi coding agent 的忠实移植：原理、阈值与卡片算法与原版 1.2.1 一致，
+到 Pi coding agent 的移植：原理、阈值与卡片算法对齐原版 1.3.0（DSH 1.3.0，Penro Loop v1.2.0 同源），
+但**不是逐行等同**——Pi 宿主没有 DSH 的 shadow 目录、官方压缩引擎与设置面，
 宿主机制差异逐项记在 [PORTING.md](./PORTING.md)。
 
 Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一次」。
@@ -14,7 +15,7 @@ Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一
 被切段替换成一张抽取式卡片，且只有当卡片能证明「硬行一条没丢」时才下刀；
 散文占比太高的段不切，留给 Pi 自带 compaction，原理同原版的 wait-80 路由。
 
-当前语义（与上游 1.2.1 同步）：
+当前语义（与上游 1.3.0 同步）：
 
 - **双模式**：端点按地址判定——`strata` 服务商、loopback、局域网与 Tailscale
   段地址算**本地模式**（照旧积极切，切点只落在最后一条用户消息之后）；
@@ -123,7 +124,7 @@ Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一
   段内最大的几条工具原文存进会话旁边的存档文件，卡上的「原文存档」行给出
   取回编号（条目 id），模型需要原文时按编号取回，不用重新读取源文件
   （原版靠宿主的 shadow 检索做这件事，Pi 没有，移植版用工具补齐）。
-- **三层融合与 Penro Loop**（1.2.0/1.2.1）：在本地小切之上再叠两层，全都由
+- **三层融合与 Penro Loop**（1.2.0–1.3.0）：在本地小切之上再叠两层，全都由
   Penro 的缓存经济学策略（按模型价目卡、缓存写倍率与在线估算的复用期／
   摘要成本，用期望值决定何时动手）驱动——
   **入站归档**：大工具结果在进入上下文之前先按动态门槛判定，值得的就把
@@ -145,6 +146,39 @@ Pi 自带 compaction 和 DSH 原版一样是「堆到阈值才调模型大压一
   （flash/lite/mini 等轻量模型自动取 lambda=2 与保真契约）。被后来的小切
   切掉的入站预览，其指针会由卡片继续携带（`[shadow:cut:<id>]` 行），
   原文始终可达。
+- **折叠语义与 1.3.0 对齐**：阶段折叠支持 `text: null`——先把该段原文归档、
+  不落卡，等价于「删除一条旧摘要」；合并两个不相邻的纯摘要时，中间的工作组与
+  原文指针仍留在表面，不会被顺手吞掉。`latest` 与 `experimental` 下，一批里
+  多个纯摘要的合并按**整批联合**净收益定价（`paper-v1` 仍逐段单独校验）。
+  `override`（单个摘要允许原位改写、宁可不缩短）与 `correction` 都只对
+  `experimental` 开放，一次只能改一条摘要，且只能二选一。
+- **experimental 追加纠正**：`experimental` 预设下，`live_compact_context` 的
+  `changes` 可带 `correction: true`——在一条摘要**末尾追加**事实纠正，**原摘要
+  不动、不落任何替换**。工具保留原文并归档纠正记录，宿主把
+  `Correction to <id>: <text>` 追加在工具返回值末尾（Pi 侧由控制器的
+  `takeCorrection()` 取用，只取一次）；待处理的纠正会被新用户轮、预设切换
+  或官方压缩取消。
+- **折叠目录与 index**：`fold:index` 按当前可见顺序列出各折叠阶段（带历史归档
+  标记），每条给出 `fold:<id>:catalog` 链接；`fold:<id>:catalog` 是分层的目录
+  文档，仍可按 `#L` 行段回查原文。目录内联上限 800 token，超出改为指针。
+- **统计与经济学**：`/live-compact` 提供会话内控制面——
+  `status | stats | economics | freeze | unfreeze | preset latest|paper-v1|experimental`
+  （`preset` 也接受别名 `vnext`）。此外 `/live-compact stats --review` 给出统计
+  后缀重写量偏大的批次。`freeze`/`unfreeze` 暂停/恢复压缩，
+  `status` 显示当前状态；状态与预设随会话持久化。`SPINE_OBSERVE_CUTS=1` 时，
+  每批小切前后相邻的模型用量会被记录到会话旁的 `<会话>.economics.jsonl`
+  （含 batch 类型、刀数、`saved`/`rewrite` 估算与数字用量，不含消息、模型与
+  价格），`economics` 据此给出缓存命中率、回本次数与假设价格下的净额；
+  `--prices=input,read,write,output`、`--calls=1..1000000`、`--json` 可调。
+  没有 `SPINE_OBSERVE_CUTS=1` 时什么都不写。
+- **宿主差异**（与 DSH 不同、也不假装相同的地方）：DSH 的会话控制写在
+  shadow 目录的 `controls-<hash>.json`、经济用量写在 `spine-cut-usage.jsonl`；
+  Pi 没有 shadow 目录，控制面改为**分支上的一条 `spine-controls` 自定义条目**
+  （旧分支保留它自己的控制状态，不重写历史，写失败则状态不变），经济用量改写
+  会话旁 sidecar；Pi 也没有 DSH Web 的输入栏状态胶囊／浮动面板，也没有
+  `dsh-live-compact` 的 `stats`/`economics`/`repair-v4` 全局 CLI（会话内的
+  `/live-compact stats|economics` 对应其会话统计与经济学口径）。这些是宿主面
+  缺失，不是行为偏差，逐项记在 PORTING.md #68–#71。
 
 与原版的一处天然改进：Pi 会话文件是 append-only，被切的原文条目仍在档里，
 所以不需要原版那个只增不删的明文 shadow 目录——序号指针直接指向会话条目。
@@ -184,7 +218,8 @@ pi -e /path/to/pi-live-compact/extensions/live-compact.ts
 | `SPINE_INGRESS_OFFLOAD` | 未设（开） | 设为 `0` 时关掉大工具结果的入站归档（1.2.0） |
 | `SPINE_INGRESS_MIN_TOKENS` | `0` | 入站归档的附加下限（token）；0 表示完全由 Penro 策略动态计算（1.2.0） |
 | `SPINE_STAGE_FOLD` | 未设（开） | 设为 `0` 时关掉阶段折叠（notice 与 fold 动作）（1.2.0） |
-| `SPINE_PENRO_PRESET` | `latest` | 策略预设：`latest`（别名 `vnext`）、`paper-v1`（固定 λ=1）、`experimental`（归档反馈衰减）。切换时重建策略，实验预设允许单个摘要用 `override:true` 做不缩短的更新；暂不支持 `correction`。 |
+| `SPINE_PENRO_PRESET` | `latest` | 策略预设：`latest`（别名 `vnext`）、`paper-v1`（固定 λ=1）、`experimental`（归档反馈衰减；`override:true` 与 `correction:true` 都仅此预设可用，且一次只能改一条摘要）。切换时重建策略并清掉挂起的纠正。 |
+| `SPINE_OBSERVE_CUTS` | 未设（关） | 设为 `1` 时把每批小切前后的相邻模型用量记录到会话旁 `<会话>.economics.jsonl`，供 `/live-compact economics` 汇总（1.2.3） |
 | `SPINE_ENGINE_MODE` | 未设 | `SPINE_ENGINE` 的备用名称，后者优先。 |
 | `SPINE_TURN_END_MIN_GAIN` | `0` | 余量充足时，推迟净收益低于此 token 值且重写成本更高的轮末批次。 |
 | `SPINE_APPEND_ONLY_GUARD` | `auto` | `on` 强制暂停小切和折叠，`off` 关闭保护；`auto` 根据路由和推理块判断。 |
@@ -199,7 +234,7 @@ Pi 版保持同名同默认值，并额外钳制 `MIN ≤ MAX`（见 PORTING.md 
 ## 测试
 
 ```sh
-npm test   # node --test，卡片构建器、模式判定、选段逻辑、取回存档、冷却与处理器接线共 155 个用例（handler 用例需 node_modules 里能解析到 typebox，在 Pi 机器上链到 Pi 自带的那份即可）
+npm test   # node --test，卡片构建器、模式判定、选段逻辑、取回存档、冷却、Penro 折叠与处理器接线共 270+ 个用例（handler 用例需 node_modules 里能解析到 typebox，在 Pi 机器上链到 Pi 自带的那份即可）
 ```
 
 ## 许可与来源
