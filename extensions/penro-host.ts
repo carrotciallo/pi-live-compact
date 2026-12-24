@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { readable } from "./structure-view.ts";
+import { isArchiveRead, isPureRead } from "./read-targets.ts";
 import { estimateTokens, isCheckpointKind } from "./plan.ts";
 import {
   POLICY_PRIORS,
@@ -454,15 +455,10 @@ const ingressExcluded = new Set([
 const ingressReads = new Set(["read"]);
 const diagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
 
-function touchesVault(args: unknown, vaultDir: string | null): boolean {
-  const input = JSON.stringify(args ?? {}).replaceAll("\\\\", "/").toLowerCase();
-  if (
-    (vaultDir && input.includes(vaultDir.replaceAll("\\", "/").toLowerCase())) ||
-    /compaction-spine[\\/]shadow|spine-shadow|\.penro\.jsonl|\.spine\.jsonl/.test(input)
-  )
-    return true;
+function touchesVault(name: string, args: unknown, vaultDir: string | null): boolean {
+  if (isArchiveRead(name, args)) return true;
   const record = args as Record<string, unknown> | null;
-  for (const path of [record?.path, record?.file_path, record?.file, record?.directory]) {
+  for (const path of [record?.path, record?.filePath, record?.file_path, record?.file, record?.directory]) {
     if (typeof path !== "string" || !vaultDir) continue;
     let full = resolve(path);
     try {
@@ -529,12 +525,12 @@ export interface OffloadInput {
 
 export function offloadIngress(input: OffloadInput): string | undefined {
   const { name, callId, controller, settings, vault } = input;
-  const read = ingressReads.has(name);
+  const read = ingressReads.has(name) || (name === "run_code" && isPureRead(name, input.args));
   if (
     !settings.ingressOffload ||
     !validId(callId) ||
     ingressExcluded.has(name) ||
-    touchesVault(input.args, vault.sessionDir) ||
+    touchesVault(name, input.args, vault.sessionDir) ||
     input.aborted
   )
     return undefined;

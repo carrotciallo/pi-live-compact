@@ -127,6 +127,13 @@ test("ingress offload archives a large bash result and leaves a preview with the
     blocks: [{ type: "text", text: "x".repeat(44000) }],
     controller, settings: piHybridSettings({}), vault,
   }), undefined);
+  const probe = (callId: string, code: string, text: string) => offloadIngress({
+    name: "run_code", callId, args: { code }, isError: false,
+    blocks: [{ type: "text", text }], controller, settings: piHybridSettings({}), vault,
+  });
+  assert.equal(probe("pure-small", 'await tools.read("src/a.ts")', "x".repeat(44000)), undefined);
+  assert.ok(probe("pure-large", 'await tools.read("src/a.ts")', read13k));
+  assert.equal(probe("sidecar", 'await tools.read("/tmp/s.penro.jsonl")', read13k), undefined);
   // SPINE_INGRESS_OFFLOAD=0 stands the whole layer down.
   assert.equal(offloadIngress({
     name: "bash", callId: "call-off", args: {}, isError: false,
