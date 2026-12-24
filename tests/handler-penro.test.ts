@@ -159,7 +159,7 @@ test("context notice invites the fold; the tool commits it and turn_end lands it
   assert.ok(records[0].data.folds[0].entryIds.includes("t1"));
 });
 
-async function foldOnce(opts: { appendEntry?: boolean; notify?: (...args: any[]) => void } = {}) {
+async function foldOnce(opts: { appendEntry?: boolean; notify?: (...args: any[]) => void } = {}, text: string | null = "Stage one is built and tested.") {
   const ext = makeExtension(opts);
   await ext.sessionStart({}, ext.ctx);
   ext.setProjection(stageProjection(false));
@@ -170,11 +170,28 @@ async function foldOnce(opts: { appendEntry?: boolean; notify?: (...args: any[])
   const groupIds = /r(\d+)\.\.r(\d+)/.exec(noticeText);
   const outcome = await tool.execute(
     "foldcall",
-    { action: "fold", changes: [{ start_id: `r${groupIds[1]}`, end_id: `r${groupIds[2]}`, text: "Stage one is built and tested." }] },
+    { action: "fold", changes: [{ start_id: `r${groupIds[1]}`, end_id: `r${groupIds[2]}`, text }] },
     undefined, undefined, ext.ctx,
   );
   return { ext, noticeText, outcome: JSON.parse(outcome.content[0].text) };
 }
+
+test("null fold omits the whole span and stays discoverable after session reload", async t => {
+  if (!liveCompact) return t.skip("typebox not resolvable outside Pi");
+  const { ext, outcome } = await foldOnce({}, null);
+  const target = outcome.folded[0];
+  const landed = await ext.turnEnd({ context: { contextEntries: stageProjection(true) }, toolResults: [resultMsg("foldcall", "{}")] }, ext.ctx);
+  assert.ok(landed?.entries?.length);
+  assert.ok(landed.entries.every((e: any) => e.replacement === null));
+  assert.equal(ext.appended.filter(e => e.customType === "spine-fold").length, 0);
+  ext.setProjection([]);
+  await ext.sessionStart({}, ext.ctx);
+  const tool = ext.tools.get("live_compact_context");
+  const read = async (target: string) => JSON.parse((await tool.execute("lookup", { action: "read", target }, undefined, undefined, ext.ctx)).content[0].text);
+  assert.ok(JSON.stringify(await read("fold:index")).includes(target));
+  assert.ok((await read(target)).lines.length);
+  assert.ok((await read(`${target}:catalog`)).lines.length);
+});
 
 test("a throwing notify never aborts a pending fold landing (metadata + drafts still land)", async (t) => {
   if (!liveCompact) return t.skip("typebox not resolvable outside Pi");

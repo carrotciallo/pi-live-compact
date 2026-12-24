@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { readable } from "./structure-view.ts";
+import { foldIndex } from "./fold-index.ts";
 import { isArchiveRead, isPureRead } from "./read-targets.ts";
 import { estimateTokens, isCheckpointKind } from "./plan.ts";
 import {
@@ -274,6 +275,10 @@ export class VaultStore {
     return { record, text };
   }
 
+  foldTargets(): string[] {
+    return [...this.entries.keys()].filter(key => /^fold:[a-f0-9-]{36}$/.test(key));
+  }
+
   has(target: string): boolean {
     return this.entries.has(target);
   }
@@ -289,6 +294,7 @@ export function readArchive(
   args: { target?: unknown; query?: unknown; offset?: unknown; limit?: unknown; column?: unknown },
   estimate: (text: string) => number,
   cutLookup?: CutLookup,
+  visibleFolds: string[] = [],
 ): { target: string; totalLines: number; offset: number; nextOffset: number | null; nextColumn?: number; lines: { line: number; text: string }[] } {
   const { target, query, limit = 160, column = 0 } = args as {
     target?: string;
@@ -307,6 +313,7 @@ export function readArchive(
   if (!key || ![offset, limit, column].every(Number.isSafeInteger) || offset < 1 || (limit as number) < 1 || (column as number) < 0)
     denied();
   const lookup = (t: string): string => {
+    if (t === "fold:index") return foldIndex([...visibleFolds, ...vault.foldTargets()], visibleFolds);
     const match = /^(?:(ingress|cut|fold):)?([A-Za-z0-9_@.-]+)(:catalog)?$/.exec(t);
     if (!match || !validId(match[2])) denied();
     const [, kind, id, catalog] = match as unknown as [string, string | undefined, string, string | undefined];
@@ -636,6 +643,15 @@ function rangeTitle(group: PenroGroup): string {
   return cue(first.text.slice(0, 200)).slice(0, 48);
 }
 
+// Upstream 1.3.0 directory(): a reconciling survivor names the deleted
+// folds it absorbed. Its own row is the survivor's title (later-group
+// order is grouping order on Pi), with "→" blanked and well-formed text
+// so the catalog never carries a lone surrogate into the vault.
+function earlierStageEntry(group: PenroGroup, foldCards: Map<string, string>): string {
+  const title = rangeTitle(group).replaceAll("→", " ").replace(/[\uD800-\uDBFF]$/, "");
+  return `- Earlier stage: ${title} → fold:${foldCards.get(group.entryIds[0])}:catalog`;
+}
+
 function directory(
   span: PenroGroup[],
   target: string,
@@ -667,17 +683,23 @@ function directory(
     size = 0;
   }
   const messages = span.flatMap((g) => g.texts.map((t) => ({ ...t, group: g })));
+  const titled = new Set<string>();
   for (const m of messages) {
     if (m.group.kind === "summary") {
       const foldId = foldCards.get(m.group.entryIds[0]);
       if (foldId) {
         const old = vault.loadArchive("fold:" + foldId);
-        inherited.add("- Earlier stage → fold:" + foldId);
-        for (const entry of (old.record.catalog ?? "").split("\n")) if (entry) inherited.add(entry);
+        if (!titled.has(m.group.entryIds[0])) {
+          titled.add(m.group.entryIds[0]);
+          inherited.add(earlierStageEntry(m.group, foldCards));
+        }
+        const leaf = old.record.catalog?.split("\n").find(line => line.includes(`→ fold:${foldId}#L`));
+        if (leaf) inherited.add(leaf);
       }
     }
     const body = m.text;
-    for (const match of body.matchAll(/\[shadow:(ingress|cut):([A-Za-z0-9_@.-]+)\]/g))
+    const direct = m.group.kind === "summary" ? body.split("<penro_directory>", 1)[0] : body;
+    for (const match of direct.matchAll(/\[shadow:(ingress|cut):([A-Za-z0-9_@.-]+)\]/g))
       inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
     for (const line of [label, ...readable(body, estimate).split("\n")]) {
@@ -712,7 +734,17 @@ export interface FoldPlan {
   target: string;
   foldId: string;
   entryIds: string[];
+  // Empty for a deletion (`text: null`): the landing omits the span, the
+  // archive keeps the verbatim transcript (upstream 1.3.0 foldCheckpoint
+  // null branch / isDeleted tombstone).
   cardText: string;
+  deleted?: boolean;
+  // Experimental only: explicitly permits a non-shrinking rewrite of a
+  // single summary.
+  override?: boolean;
+  // Tokens the card prices at: the card text, or the minimal tombstone
+  // (one token) for a deletion.
+  summaryTokens?: number;
   observation: {
     kind: string;
     pool?: string;
@@ -770,6 +802,16 @@ function revivesTodo(
   if (!updates.length || !removed(updates[0])) return false;
   return updates[0].open || updates.find((update) => !removed(update))?.open === true;
 }
+
+// Upstream 1.3.0 commit() change shape: `text: null` deletes an obsolete
+// entry; `override` (experimental only) allows a non-shrinking in-place
+// rewrite of a single summary.
+export type FoldChange = {
+  start_id: string;
+  end_id?: string;
+  text: string | null;
+  override?: boolean;
+};
 
 export class PenroController {
   pending = new Map<string, number | undefined>();
@@ -1120,7 +1162,9 @@ export class PenroController {
         "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
         `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
         "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
-        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind.",
+        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
+        this.policy.settings.preset === "experimental" &&
+          "For one summary only: override:true explicitly permits a non-shrinking in-place rewrite.",
         this.tier?.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
       ].filter(Boolean).join("\n");
       const entriesText = shown.map(({ first, last, tokens }) => {
@@ -1198,15 +1242,22 @@ export class PenroController {
       query?: string;
       column?: number;
       queries?: string[];
-      changes?: { start_id: string; end_id?: string; text: string }[];
+      changes?: FoldChange[];
     },
     entries: SpanEntry[],
     exec: { toolCallId: string },
     compactionIds: Set<string>,
   ): Promise<unknown> {
     if (args.action === "read") {
+      const base = typeof args.target === "string" ? args.target.split("#")[0] : "";
+      if (base === "fold:index") {
+        const visible = entries.flatMap(entry => {
+          const id = this.foldCards.get(entry.id);
+          return id && entry.text.includes(`[shadow:fold:${id}]`) ? [`fold:${id}`] : [];
+        });
+        return readArchive(this.vault, args, this.estimate, this.cutLookup, visible);
+      }
       const page = readArchive(this.vault, args, this.estimate, this.cutLookup);
-      const base = (args.target as string).split("#")[0];
       const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
       if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
       else this.recordArchiveMiss();
@@ -1319,7 +1370,7 @@ export class PenroController {
   private commitFold(
     groups: PenroGroup[],
     entries: SpanEntry[],
-    changes: { start_id: string; end_id?: string; text: string }[] | undefined,
+    changes: FoldChange[] | undefined,
   ): { folded: string[] } {
     const grant = this.grant as PenroGrant;
     // Validation rejections arm the bounded replay: the next request
@@ -1336,20 +1387,40 @@ export class PenroController {
       throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
     }
     const used = new Set<string>();
+    // Upstream 1.3.0: fields outside the preset's change shape are refused.
+    // Correction is not ported (PORTING.md), so an experimental change may
+    // carry only `override` beside the base fields.
+    const experimental = this.policy?.settings.preset === "experimental";
+    const fields = ["start_id", "end_id", "text", ...(experimental ? ["override"] : [])];
     const plans = changes.map((change, index) => {
-      if (!change || typeof change !== "object") {
+      if (!change || typeof change !== "object" || Array.isArray(change)) {
         armRetry();
         throw Error("Invalid fold change");
       }
-      const { start_id, end_id, text } = change;
+      if (Object.keys(change).some((key) => !fields.includes(key))) {
+        armRetry();
+        throw Error("Invalid fold change");
+      }
+      const { start_id, end_id, text, override } = change;
+      if (override !== undefined && typeof override !== "boolean") {
+        armRetry();
+        throw Error("Expected boolean override");
+      }
       const targetEndId = end_id ?? start_id;
       const i = groups.findIndex((g) => g.id === start_id);
       const j = groups.findIndex((g) => g.id === targetEndId);
-      if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000) {
+      if (
+        i < 0 || j < i ||
+        (text !== null && (typeof text !== "string" || !text.trim() || text.length > 32000 || /<\/?penro_directory\b/.test(text)))
+      ) {
         armRetry();
         throw Error("Invalid fold range or summary");
       }
       const span = groups.slice(i, j + 1);
+      if (override && (span.length !== 1 || span[0].kind !== "summary" || text === null)) {
+        armRetry();
+        throw Error("Choose one correction mode for a single summary");
+      }
       if (span.some((g) => !grant.spans.has(g.id)) && grant.spans.has(start_id) && grant.spans.has(targetEndId)) {
         const missing = span.find((g) => !grant.spans.has(g.id))!;
         armRetry();
@@ -1389,23 +1460,17 @@ export class PenroController {
       const foldId = cryptoRandomUUID();
       const target = "fold:" + foldId;
       const dir = directory(span, target, this.estimate, this.vault, this.foldCards);
-      const cardText = text.trim() + "\n[shadow:" + target + "]\n" + dir.text;
-      const summaryTokens = this.estimate(cardText);
+      // Upstream 1.3.0 foldCheckpoint(null): a deletion keeps no card —
+      // the span is omitted by the landing while the verbatim transcript
+      // and directory stay archived under the fold target.
+      const cardText = text === null ? "" : text.trim() + "\n[shadow:" + target + "]\n" + dir.text;
+      const summaryTokens = text === null ? 1 : this.estimate(cardText);
       const removedTokens = span.reduce((n, g) => n + g.tokens, 0);
       const removedSummaryTokens = span
         .filter((g) => g.kind === "summary")
         .reduce((n, g) => n + g.tokens, 0);
-      if (
-        !Number.isSafeInteger(summaryTokens) ||
-        !Number.isSafeInteger(removedTokens) ||
-        summaryTokens <= 0 ||
-        removedTokens - summaryTokens < minimumSaving(removedTokens)
-      ) {
-        armRetry();
-        throw Error("Insufficient net saving");
-      }
       const observation: FoldPlan["observation"] = {
-        kind: removedSummaryTokens ? "fold" : "append",
+        kind: text === null ? "delete" : removedSummaryTokens ? "fold" : "append",
         removedTokens,
         summaryTokens,
         removedSummaryTokens,
@@ -1423,10 +1488,69 @@ export class PenroController {
         entryIds: span.flatMap((g) => g.entryIds),
         cardText,
         observation,
-        summaryTextTokens: this.estimate(text.trim()),
+        summaryTextTokens: text === null ? 1 : this.estimate(text.trim()),
+        text,
+        override,
+        onlySummaries: span.every((g) => g.kind === "summary"),
+        summaryTokens,
         dir,
-      } as FoldPlan & { dir: ReturnType<typeof directory> };
+      };
     });
+    // Upstream 1.3.0: a reconciling survivor (a card alongside deletions)
+    // records every deleted span as a Reconciled link ahead of its own
+    // directory entries, so the omitted evidence stays reachable through
+    // the survivor's archive. The card and its price follow.
+    const primary = plans.find((plan) => plan.text !== null);
+    const deleted = plans.filter((plan) => plan.text === null);
+    if (primary && deleted.length) {
+      const links = deleted.map((plan) => `- Reconciled deleted span → ${plan.target}:catalog`);
+      const entries = [...links, ...primary.dir.catalog.split("\n").filter(Boolean)];
+      primary.dir.catalog = entries.join("\n");
+      let inline = primary.dir.catalog;
+      if (this.estimate(inline) > 800) {
+        const pointer = `- ${entries.length} archived spans → ${primary.target}:catalog`;
+        const prefix: string[] = [];
+        for (const entry of entries) {
+          if (this.estimate([...prefix, entry, pointer].join("\n")) > 800) break;
+          prefix.push(entry);
+        }
+        inline = [...prefix, pointer].join("\n");
+      }
+      primary.dir.text = "<penro_directory>\n" + inline + "\n</penro_directory>";
+      primary.cardText = primary.text.trim() + "\n[shadow:" + primary.target + "]\n" + primary.dir.text;
+      primary.summaryTokens = this.estimate(primary.cardText);
+      primary.observation.summaryTokens = primary.summaryTokens;
+    }
+    // Upstream 1.3.0 transferred joint saving: under latest/experimental
+    // a batch whose changes are all pure-summary (a reconciling survivor
+    // plus deletions) is priced as one net saving over the whole batch,
+    // not per change — so a deletion that saves little alone still passes
+    // when its survivor carries the cost. paper-v1 keeps validating each
+    // change separately (its independent net-saving contract).
+    const transferred =
+      this.policy?.settings.preset !== "paper-v1" && !!primary?.onlySummaries &&
+      deleted.length > 0 && deleted.every((plan) => plan.onlySummaries)
+        ? [primary, ...deleted]
+        : [];
+    const rejectsSaving = (selected: typeof plans): boolean => {
+      const removed = selected.reduce((sum, plan) => sum + plan.observation.removedTokens, 0);
+      const retained = selected.reduce((sum, plan) => sum + plan.observation.summaryTokens, 0);
+      return removed - retained < minimumSaving(removed);
+    };
+    for (const plan of plans) {
+      const { removedTokens, summaryTokens } = plan.observation;
+      if (
+        !Number.isSafeInteger(removedTokens) || !Number.isSafeInteger(summaryTokens) || summaryTokens <= 0 ||
+        (!plan.override && !transferred.includes(plan) && rejectsSaving([plan]))
+      ) {
+        armRetry();
+        throw Error("Insufficient net saving");
+      }
+    }
+    if (transferred.length && !primary!.override && rejectsSaving(transferred)) {
+      armRetry();
+      throw Error("Insufficient net saving");
+    }
     if (!validateDeletionBoundary(grant.decision, [...used])) {
       armRetry();
       throw Error("Protected or non-contiguous fold boundary");
@@ -1445,7 +1569,11 @@ export class PenroController {
     // plans land as context_edit drafts at the enclosing turn_end
     // boundary (live-compact.ts), which also records the fold in the
     // session. Until then the grant stays consumed.
-    this.pendingFold = plans.map(({ dir: _dir, ...plan }) => plan);
+    this.pendingFold = plans.map(({ dir: _dir, text, override, onlySummaries, ...plan }) => ({
+      ...plan,
+      ...(override ? { override: true } : {}),
+      ...(text === null ? { deleted: true } : {}),
+    }));
     this.invalidateGrant();
     return { folded: plans.map((p) => p.target) };
   }

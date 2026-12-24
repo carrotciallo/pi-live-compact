@@ -747,7 +747,7 @@ export default function liveCompact(pi: PiExtensionAPI) {
     name: "live_compact_context",
     label: "Live Compact Context",
     description:
-      "Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold', changes=[{start_id, end_id?, text}]) ONLY when a <live_compact_notice> is present.",
+      "Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:index'|'fold:<id>'|'fold:<id>:catalog'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold', changes=[{start_id, end_id?, text}]) ONLY when a <live_compact_notice> is present.",
     promptSnippet: "live_compact_context: read archived context, find groups, or fold completed stages when a notice invites it",
     promptGuidelines: [
       "Call live_compact_context with action='fold' only when a <live_compact_notice> is present, and call it alone (no other tool calls in the same message).",
@@ -765,8 +765,10 @@ export default function liveCompact(pi: PiExtensionAPI) {
           Type.Object({
             start_id: Type.String(),
             end_id: Type.Optional(Type.String()),
-            text: Type.String(),
-          }),
+            text: Type.Union([Type.String(), Type.Null()], { description: "Summary, or null to archive and omit an authorized range" }),
+            override: Type.Optional(Type.Boolean({ description: "Experimental: allow a single non-shrinking summary update" })),
+          }, { additionalProperties: false }),
+          { minItems: 1, maxItems: 8 },
         ),
       ),
     }),
@@ -930,14 +932,16 @@ export default function liveCompact(pi: PiExtensionAPI) {
         // write failure stops the commit, so the surface never carries a
         // card the session file does not record (and onFoldCommitted is
         // never told about a fold that did not land).
-        const persisted = persistFoldMetadata(pi, landing.landed);
+        const cards = landing.carded;
+        const persisted = !cards.length || persistFoldMetadata(pi, cards);
         if (!persisted) {
           notifyText("spine fold metadata write failed; landing skipped", "warning");
         } else {
           const drafts: ContextEditDraft[] = landing.drafts;
           const landedPlans = landing.landed.map((entry) => entry.plan);
           for (const { plan } of landing.landed) {
-            foldCards.set(plan.entryIds[0], plan.foldId);
+            for (const id of plan.entryIds) foldCards.delete(id);
+            if (plan.cardText) foldCards.set(plan.entryIds[0], plan.foldId);
           }
           penroCtl.onFoldCommitted(landedPlans, landing.delta);
           if (!midRun) settleTurnBaseline();
