@@ -12,7 +12,9 @@
 // the same boundary the local cuts already use (PORTING.md #56).
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import {
+  closeSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { estimateTokens, isCheckpointKind } from "./plan.ts";
 import {
@@ -41,8 +43,23 @@ import { isCardEntry, protectedTodoIndex, visibleTodoUpdates, type SpanEntry } f
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 export const validId = (id: unknown): id is string =>
   typeof id === "string" && /^[A-Za-z0-9_@.-]{1,240}$/.test(id) && !id.includes("..");
+
+// Upstream 1.2.2/1.2.3 net-saving floor and change count, shared by
+// notice filtering and commit validation.
+const MAX_FOLD_CHANGES = 8;
+const minimumSaving = (tokens: number): number => Math.max(256, Math.ceil(tokens * 0.01));
+const pausedFoldError =
+  "Stage fold paused after repeated rejections; do not retry fold—continue the task normally (automatic compaction remains active)";
 const denied = (): never => {
   throw Error("Unknown or unavailable session archive");
+};
+const archiveExists = (): Error =>
+  Object.assign(Error("Unknown or unavailable session archive"), { code: "EEXIST", penroVault: true });
+// A duplicate destination is the one refusal that is not a failure: the
+// caller keeps its text inline (EEXIST). Every other archive refusal is
+// a persistence or validation failure and propagates.
+const duplicate = (): never => {
+  throw archiveExists();
 };
 
 // Upstream caps an archive pair at the shadow byte budget (256MB).
@@ -67,7 +84,17 @@ export class VaultStore {
   sessionId: string | null = null;
 
   bind(sessionFile: string | undefined, sessionId?: string): void {
-    if (!sessionFile) return;
+    if (!sessionFile) {
+      // Switching from a session file to the no-file memory mode drops
+      // the binding and the loaded entries with it.
+      if (this.sidecar !== null) {
+        this.sidecar = null;
+        this.sessionDir = null;
+        this.sessionId = null;
+        this.entries.clear();
+      }
+      return;
+    }
     const sidecar = `${sessionFile}.penro.jsonl`;
     if (sidecar === this.sidecar) {
       if (sessionId) this.sessionId = sessionId;
@@ -95,26 +122,145 @@ export class VaultStore {
     }
   }
 
+  // Upstream 1.2.3 archiveBatch, mapped to the sidecar append: every
+  // item is validated (target, record cap, duplicate destinations)
+  // before the first byte is written, and a batch is one atomic write
+  // of its combined lines (tmp + fsync + rename, so one line is never
+  // torn). With a bound session file a failed write rejects the whole
+  // batch and leaves the in-memory map untouched; the no-file memory
+  // mode never persists and never fails. An ID already present in the
+  // sidecar (live or earlier session) is immutable: EEXIST.
   archive(target: string, text: string, extra: { lengths?: number[]; catalog?: string } = {}): void {
-    const [kind, id] = target.split(":");
-    if ((kind !== "ingress" && kind !== "fold") || !validId(id)) denied();
-    if (kind === "fold" && !/^[a-f0-9-]{36}$/.test(id)) denied();
-    const record: VaultEntry = {
-      ...extra,
-      target,
-      sha256: digest(text),
-      bytes: Buffer.byteLength(text),
-      text,
-    };
-    if (Buffer.byteLength(JSON.stringify(record)) > ARCHIVE_MAX_BYTES || !(text as string & { isWellFormed?: () => boolean }).isWellFormed?.()) denied();
-    this.entries.set(target, record);
-    if (this.sidecar) {
-      try {
-        appendFileSync(this.sidecar, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-      } catch {
-        // Persistence is best-effort; the in-memory copy still serves.
+    this.archiveBatch([{ target, text, extra }]);
+  }
+
+  archiveBatch(
+    items: { target: string; text: string; extra?: { lengths?: number[]; catalog?: string } }[],
+  ): void {
+    const base = this.prepare(items);
+    // Memory mode: no sidecar, so only the in-memory map can collide.
+    if (!this.sidecar) {
+      for (const record of base) {
+        if (this.entries.has(record.target)) duplicate();
       }
+      for (const record of base) this.entries.set(record.target, record);
+      return;
     }
+    if (!base.length) return;
+    // The temp file doubles as the writer lock: it is created with
+    // O_EXCL before the sidecar is read, so a concurrent writer fails
+    // with EEXIST instead of racing the duplicate check. Only the writer
+    // that created the temp ever removes it; a failed partial write is
+    // cleaned up, an EEXIST never is.
+    const sidecar = this.sidecar;
+    const tmp = `${sidecar}.tmp`;
+    let fd: number;
+    try {
+      fd = openSync(tmp, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") duplicate();
+      throw error;
+    }
+    let open = true;
+    try {
+      // Under the lock: the persisted targets are re-checked against the
+      // sidecar (the in-memory map may lag behind another writer), then
+      // the old bytes and the new batch are written, fsynced and landed
+      // by one rename.
+      const existing = this.readExisting(sidecar);
+      for (const record of base) {
+        for (const line of existing.toString("utf8").split("\n")) {
+          if (!line.trim()) continue;
+          let rec: { target?: unknown } | undefined;
+          try {
+            rec = JSON.parse(line);
+          } catch {
+            // A torn earlier line does not make the archive unwritable.
+            continue;
+          }
+          if (rec && typeof rec.target === "string" && rec.target === record.target) duplicate();
+        }
+      }
+      // A sidecar whose last line lacks a newline would glue the new
+      // record onto it; separate it so both lines stay parseable.
+      const needsNewline = existing.length > 0 && existing[existing.length - 1] !== 0x0a;
+      const payload = base.map((record) => `${JSON.stringify(record)}\n`).join("");
+      writeFileSync(fd, existing);
+      if (needsNewline) writeFileSync(fd, "\n");
+      writeFileSync(fd, payload);
+      fsyncSync(fd);
+      closeSync(fd);
+      open = false;
+      renameSync(tmp, sidecar);
+      this.fsyncDir(dirname(sidecar));
+    } catch (error) {
+      if (open) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+      // This writer created the temp, so it is always its own to remove:
+      // including after a partial write or a duplicate found under lock.
+      try {
+        unlinkSync(tmp);
+      } catch {}
+      throw error;
+    }
+    for (const record of base) this.entries.set(record.target, record);
+  }
+
+  // Preflight without the lock: target form, non-well-formed text, the
+  // byte cap and duplicate destinations within the batch reject the
+  // whole batch before any file is touched. Immutability (EEXIST) is
+  // checked under the temp lock, against the sidecar as it is now.
+  private prepare(
+    items: { target: string; text: string; extra?: { lengths?: number[]; catalog?: string } }[],
+  ): VaultEntry[] {
+    if (!Array.isArray(items)) denied();
+    const seen = new Set<string>();
+    const batch: VaultEntry[] = [];
+    let total = 0;
+    for (const { target, text, extra = {} } of items) {
+      if (typeof target !== "string") denied();
+      const [kind, id] = target.split(":");
+      if ((kind !== "ingress" && kind !== "fold") || !validId(id)) denied();
+      if (kind === "fold" && !/^[a-f0-9-]{36}$/.test(id)) denied();
+      if (seen.has(target)) duplicate();
+      if (typeof text !== "string" || !(text as string & { isWellFormed?: () => boolean }).isWellFormed?.()) denied();
+      const record: VaultEntry = {
+        ...extra,
+        target,
+        sha256: digest(text),
+        bytes: Buffer.byteLength(text),
+        text,
+      };
+      const line = JSON.stringify(record) as string;
+      if (typeof line !== "string" || !(line as string & { isWellFormed?: () => boolean }).isWellFormed?.()) denied();
+      const bytes = Buffer.byteLength(line) + 1;
+      total += bytes;
+      if (bytes > ARCHIVE_MAX_BYTES || total > ARCHIVE_MAX_BYTES) denied();
+      seen.add(target);
+      batch.push(record);
+    }
+    return batch;
+  }
+
+  private readExisting(path: string): Buffer {
+    if (!existsSync(path)) return Buffer.alloc(0);
+    if (!statSync(path).isFile())
+      throw Object.assign(Error("Unknown or unavailable session archive"), { code: "EISDIR" });
+    return readFileSync(path);
+  }
+
+  private fsyncDir(dir: string): void {
+    try {
+      const fd = openSync(dir, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {}
   }
 
   loadArchive(target: string): { record: VaultRecord; text: string } {
@@ -433,7 +579,17 @@ export function offloadIngress(input: OffloadInput): string | undefined {
     )
   )
     return undefined;
-  vault.archive(target, text, { lengths: blocks.map((b) => (b.text ?? "").length) });
+  // One immutable archive per ID (1.2.3): a repeated call keeps its result
+  // inline (EEXIST). With a session file any other failure of the write
+  // propagates so the host never swaps in a preview whose archive was not
+  // saved; the no-file memory mode never persists and never throws.
+  try {
+    vault.archive(target, text, { lengths: blocks.map((b) => (b.text ?? "").length) });
+  } catch (error) {
+    const failure = error as { code?: string; penroVault?: boolean };
+    if (failure.code === "EEXIST" && failure.penroVault === true) return undefined;
+    throw error;
+  }
   controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
   controller.log("ingress-offload", { ingressSavedTokens: total - cost });
   return preview;
@@ -582,6 +738,11 @@ export interface FoldPlan {
 
 export interface PenroGrant {
   decision: Decision;
+  // Present only on a notice the model has not answered yet: it may earn
+  // one immediate follow-up (a find or a validation rejection), never
+  // wider than this grant and never renewed twice. `retryStep` is the
+  // entry index where the step that armed it begins (null until armed).
+  retry?: { retryStep: number | null };
   allowed: Set<string>;
   spans: Map<string, string>;
   userStart: number;
@@ -598,6 +759,28 @@ export interface PenroModelInfo {
 }
 
 const fingerprintOf = (entries: SpanEntry[]): string => entries.map((e) => e.id).join(",");
+
+// Upstream 1.2.3 (penro-fold.js revivesTodo): separate changes may each
+// leave a completed list visible while their union would expose an
+// earlier, still-open list. `updates` are the surface's visible todo
+// updates newest-first (select.ts), `entries` the current projection and
+// `used` the work group ids the whole batch removes; `groups` maps those
+// ids back to the entries they cover.
+function revivesTodo(
+  updates: { index: number; open: boolean }[],
+  entries: SpanEntry[],
+  used: Set<string>,
+  groups: PenroGroup[],
+): boolean {
+  const removed = (update: { index: number }): boolean => {
+    const entry = entries[update.index];
+    if (!entry) return false;
+    const group = groups.find((g) => g.start <= update.index && update.index <= g.end);
+    return !!group && used.has(group.id);
+  };
+  if (!updates.length || !removed(updates[0])) return false;
+  return updates[0].open || updates.find((update) => !removed(update))?.open === true;
+}
 
 export class PenroController {
   pending = new Map<string, number | undefined>();
@@ -616,6 +799,13 @@ export class PenroController {
   cacheWriteMultiplier = 1;
   contextWindow = 200000;
   stats = { ingressOffloadCount: 0, ingressSavedTokens: 0, stageFoldCount: 0, recallCount: 0 };
+  // Upstream 1.2.4: same-turn rejection circuit breaker. Read by the
+  // host diagnostics; reset at a new user turn, native compaction or a
+  // successful fold.
+  turnFoldRejections = 0;
+  consecutiveFoldRejections = 0;
+  foldPausedForTurn = false;
+  foldCooldownUntilStep = 0;
   private lastAssistantId: string | null = null;
   private lastUserCount = -1;
   private vault: VaultStore;
@@ -686,6 +876,40 @@ export class PenroController {
     this.grant = null;
   }
 
+  resetFoldRejections(): void {
+    this.turnFoldRejections = 0;
+    this.consecutiveFoldRejections = 0;
+    this.foldPausedForTurn = false;
+    this.foldCooldownUntilStep = 0;
+  }
+
+  foldPaused(): boolean {
+    return this.foldPausedForTurn || this.steps < this.foldCooldownUntilStep;
+  }
+
+  recordFoldRejection(reason: unknown, alreadyPaused = false): void {
+    this.turnFoldRejections++;
+    this.consecutiveFoldRejections++;
+    if (!alreadyPaused) {
+      const text = String(reason ?? "");
+      if (/shadow backup is full|unavailable session archive/i.test(text)) {
+        // An archive problem is not the model's fault but it still drops
+        // the grant; a longer step cooldown keeps it from hammering.
+        this.foldPausedForTurn = true;
+        this.foldCooldownUntilStep = this.steps + 12;
+      } else if (this.turnFoldRejections >= 2 || this.consecutiveFoldRejections >= 3) {
+        // Two rejections in one turn (or three in a row across turns)
+        // pause folding for the rest of the turn; a run of three also
+        // cools down for the following steps, doubling up to 32 so a
+        // looping model cannot retry every turn.
+        this.foldPausedForTurn = true;
+        if (this.consecutiveFoldRejections >= 3)
+          this.foldCooldownUntilStep = this.steps + Math.min(32, 8 * (this.consecutiveFoldRejections - 1));
+      }
+      if (this.foldPausedForTurn) this.invalidateGrant();
+    }
+  }
+
   onSurfaceChanged(): void {
     this.invalidateGrant();
     this.latest = 0;
@@ -694,6 +918,7 @@ export class PenroController {
   }
 
   onNativeCompacted(): void {
+    this.resetFoldRejections();
     this.onSurfaceChanged();
     this.lastOutputTokens = undefined;
     this.policy?.onCompacted({ kind: "native", removedTokens: 0, summaryTokens: 0, removedSummaryCount: 0 });
@@ -711,6 +936,9 @@ export class PenroController {
     entries: SpanEntry[],
     compactionIds: Set<string>,
   ): void {
+    // A local cut made progress: the step cooldown no longer applies,
+    // the cross-turn rejection count still does.
+    this.foldCooldownUntilStep = 0;
     const delta = info.summaryTokens - info.removedTokens;
     this.rebaseSurface(delta);
     const groups = groupsOf(entries, { foldCards: this.foldCards, compactionIds });
@@ -738,6 +966,8 @@ export class PenroController {
   observe(entries: SpanEntry[], latestTokens: number, lastOutputTokens?: number): void {
     const userCount = entries.filter((e) => e.role === "user").length;
     if (this.lastUserCount >= 0 && userCount > this.lastUserCount) {
+      this.turnFoldRejections = 0;
+      this.foldPausedForTurn = false;
       this.invalidateGrant();
       this.lastRead.clear();
       this.lastOutputTokens = undefined;
@@ -769,19 +999,89 @@ export class PenroController {
 
   notice(entries: SpanEntry[], compactionIds: Set<string>): string | undefined {
     if (!this.policy) return undefined;
+    if (this.foldPaused()) {
+      this.invalidateGrant();
+      return undefined;
+    }
     const fingerprint = fingerprintOf(entries);
-    if (this.grant && this.grant.fingerprint === fingerprint) return this.grant.notice;
     const groups = groupsOf(entries, { foldCards: this.foldCards, compactionIds });
+    const prior = this.grant;
+    // The same request the notice was issued for is presented again
+    // (e.g. the handler re-runs context before the model's step lands):
+    // answer it with the same notice and leave the grant untouched, so an
+    // armed replay survives. Nothing else may renew a previous grant.
+    if (prior && prior.fingerprint === fingerprint) return prior.notice;
     this.grant = null;
     if (!groups.some((g) => g.complete && (g.kind === "work" || g.kind === "summary"))) return undefined;
     const user = [...groups].reverse().find((g) => g.kind === "user")?.start;
     const measured = entries.reduce((sum, e) => sum + e.tokens, 0);
     const decision = this.policy.decide(groups, this.latest || measured);
-    if (!decision.shouldNotify) return undefined;
-    const allowed = new Set(decision.authorizedIds);
-    const eligible = groups.filter((g) => g.complete && g.kind !== "user" && allowed.has(g.id));
+    const ids = entries.map((e) => e.id);
+
+    // Upstream 1.2.2 bounded replay: a find or a validation rejection from
+    // the grant's own step arms exactly one follow-up notice. It is only
+    // honoured when the next request is exactly the granted surface plus
+    // the single step that follows it (assistant call, and its tool result
+    // once appended), with no new user turn, and only over the same spans
+    // with the same signatures - never the old grant object or a wider
+    // scope. A notice the model has not answered yet may also arm.
+    // An armed replay is consumed by the very next request (its step is
+    // appended to the granted surface as one assistant entry, followed
+    // by its tool result). Any other request - a new user turn, extra
+    // entries, changed order - loses the replay; if the policy still
+    // wants a notice, that is a fresh normal grant over the new surface.
+    // A live notice the model has not answered yet reissues unchanged
+    // and keeps its arming.
+    const armedStep = prior?.retry ? prior.retry.retryStep : null;
+    const grantedLen = prior ? prior.entryIds.length : -1;
+    const sameGrantSurface =
+      !!prior && prior.userStart === (user ?? -1) && ids.length === grantedLen && prior.entryIds.every((id, i) => ids[i] === id);
+    const prefixOk =
+      !!prior &&
+      prior.userStart === (user ?? -1) &&
+      ids.length >= grantedLen &&
+      ids.length <= grantedLen + 2 &&
+      prior.entryIds.every((id, i) => ids[i] === id);
+    const stepAppended =
+      prefixOk &&
+      armedStep != null &&
+      armedStep === grantedLen &&
+      ids.length === grantedLen + 1;
+    const resultAppended =
+      prefixOk &&
+      armedStep != null &&
+      armedStep === grantedLen &&
+      ids.length === grantedLen + 2 &&
+      entries[grantedLen + 1].role === "toolResult" &&
+      entries[grantedLen].toolCalls?.some(id => id === entries[grantedLen + 1].toolResultFor);
+    const isReplay = stepAppended || resultAppended;
+    if (isReplay) {
+      // Every granted span must still exist with exactly the same entry
+      // signature, and the policy must still authorize all of them (a
+      // narrower policy never replays). The replayed scope is identical:
+      // no range may be added or dropped.
+      const oldSpans = prior!.spans;
+      const byId = new Map(groups.map((x) => [x.id, x]));
+      for (const [id, signature] of oldSpans) {
+        const current = byId.get(id);
+        if (!current || current.kind === "user" || current.entryIds.join(",") !== signature) return undefined;
+      }
+      const live = new Set(decision.authorizedIds);
+      if (![...oldSpans.keys()].every((id) => live.has(id))) return undefined;
+    } else if (!decision.shouldNotify && !(sameGrantSurface && prior?.retry)) {
+      return undefined;
+    }
+    const allowed = isReplay ? new Set(prior!.spans.keys()) : new Set(decision.authorizedIds);
+    const eligible = groups.filter((x) => x.complete && x.kind !== "user" && allowed.has(x.id));
     if (!eligible.length) return undefined;
-    const ranges: { first: PenroGroup; last: PenroGroup; tokens: number }[] = [];
+
+    interface FoldRange {
+      first: PenroGroup;
+      last: PenroGroup;
+      tokens: number;
+      groups: PenroGroup[];
+    }
+    const ranges: FoldRange[] = [];
     let previous: PenroGroup | undefined;
     for (const g of groups) {
       if (!g.complete || g.kind === "user" || !allowed.has(g.id)) {
@@ -790,42 +1090,105 @@ export class PenroController {
       }
       const prev = ranges[ranges.length - 1];
       if (prev && previous === prev.last && g.kind === prev.last.kind) {
+        prev.groups.push(g);
         prev.last = g;
         prev.tokens += g.tokens;
-      } else ranges.push({ first: g, last: g, tokens: g.tokens });
+      } else ranges.push({ first: g, last: g, tokens: g.tokens, groups: [g] });
       previous = g;
     }
-    const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - (this.latest || measured)) / 1000));
-    const target = Math.max(1, Math.round(decision.removableTokens / 1000));
-    const guidance = [
-      decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
-      decision.foldOnlyAuthorized && "Merge redundant summaries (x*) into one current-state summary.",
-      !decision.urgent && !decision.foldOnlyAuthorized &&
-        "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
-      "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
-      "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
-      this.tier?.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
-    ].filter(Boolean).join("\n");
-    const render = (map: string) => "<live_compact_notice>Completed ranges: " + map + ".\n" + guidance + "</live_compact_notice>";
-    const rendered: string[] = [];
-    for (const { first, last, tokens } of ranges) {
-      const ids = first === last ? first.id : first.id + ".." + last.id;
-      const title = rangeTitle(first);
-      const entry = ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
-      if (rendered.length && this.estimate(render([...rendered, entry].join(", "))) > 800) break;
-      rendered.push(entry);
+    // Price the same envelope commit builds: a range that cannot reach
+    // the minimum net saving is neither advertised nor deletable, and
+    // does not count as a skipped entry between listed ones.
+    const minCard = this.minFoldCardTokens();
+    const foldable = ranges.filter(({ tokens }) => tokens - minCard >= minimumSaving(tokens));
+    if (!foldable.length) return undefined;
+
+    const pressure = this.latest || measured;
+    const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - pressure) / 1000));
+    const removable = isReplay
+      ? Math.min(prior!.decision.removableTokens, decision.removableTokens)
+      : decision.removableTokens;
+    const render = (shown: FoldRange[]): string => {
+      const shownTokens = shown.reduce((sum, range) => sum + range.tokens, 0);
+      const target = Math.max(1, Math.round(Math.min(removable, shownTokens) / 1000));
+      const guidance = [
+        decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
+        decision.foldOnlyAuthorized &&
+          (shown.some(({ first, last }) => first.kind === "summary" && first !== last)
+            ? "Merge adjacent summaries within a listed xA..xB range into one current-state summary."
+            : "Condense verbose listed summary entries (x*) individually; do not merge separate entries across user turns."),
+        !decision.urgent && !decision.foldOnlyAuthorized &&
+          "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
+        "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
+        `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
+        "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
+        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind.",
+        this.tier?.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
+      ].filter(Boolean).join("\n");
+      const entriesText = shown.map(({ first, last, tokens }) => {
+        const theIds = first === last ? first.id : first.id + ".." + last.id;
+        const title = rangeTitle(first);
+        return theIds + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
+      });
+      return "<live_compact_notice>Completed ranges: " + entriesText.join(", ") + ".\n" + guidance + "</live_compact_notice>";
+    };
+    const shown = foldable.slice(0, MAX_FOLD_CHANGES);
+    let notice = render(shown);
+    while (shown.length > 1 && this.estimate(notice) > 800) {
+      shown.pop();
+      notice = render(shown);
     }
-    const notice = render(rendered.join(", "));
-    this.grant = {
-      decision,
-      allowed,
-      spans: new Map(eligible.map((g) => [g.id, g.entryIds.join(",")])),
+
+    // Only displayed entries are authorized: a range dropped by the
+    // change limit or the notice budget is neither deletable nor counts
+    // as a skipped entry, and the boundary check sees only this scope.
+    const spans = new Map<string, string>();
+    for (const range of shown)
+      for (const g of range.groups) spans.set(g.id, g.entryIds.join(","));
+    const inRange = (id: string) => spans.has(id);
+    const scoped: Decision = {
+      ...decision,
+      authorizedIds: decision.authorizedIds.filter(inRange),
+      authorizedWorkIds: decision.authorizedWorkIds.filter(inRange),
+      authorizedSummaryIds: decision.authorizedSummaryIds.filter(inRange),
+      removableTokens: removable,
+    };
+    const grant: PenroGrant = {
+      decision: scoped,
+      allowed: new Set(spans.keys()),
+      spans,
       userStart: user ?? -1,
       fingerprint,
-      entryIds: entries.map((e) => e.id),
+      entryIds: ids,
       notice,
     };
+    // A fresh notice the model has not answered yet may earn one replay
+    // (armed by a find or a validation rejection on its own step). The
+    // replay grant itself carries no retry, so it can never chain into
+    // another replay. A non-replay grant reached after an older grant
+    // was superseded keeps no retry either.
+    if (isReplay) {
+      // The replay grant carries no retry: it can never chain into a
+      // second replay, only be committed.
+    } else if (!prior || (sameGrantSurface && prior.retry)) {
+      // A fresh notice, or the same live notice reissued unchanged,
+      // may still earn one replay from its own step.
+      grant.retry = { retryStep: null };
+    }
+    this.grant = grant;
     return notice;
+  }
+
+  // The smallest card commit can produce for a fold target, i.e. the
+  // notice-time envelope upstream prices in 1.2.3: trim text plus the
+  // shadow pointer plus a minimal directory.
+  private minFoldCardTokens(): number {
+    // Upstream prices the envelope with a "fold:" target, which Pi's
+    // folder targets always carry; the placeholder id is fixed so the
+    // estimate is deterministic across calls.
+    const id = "00000000-0000-0000-0000-000000000000";
+    const card = "a\n[shadow:fold:" + id + "]\n<penro_directory>\n- a [1 tok] → fold:" + id + "#L1-L1\n</penro_directory>";
+    return this.estimate(card);
   }
 
   async execute(
@@ -871,40 +1234,88 @@ export class PenroController {
           matches.push({ id: g.id, tokens: g.tokens, cue: cue(text.slice(Math.max(0, index - 35), index + 90)) });
         if (matches.length === 20) break;
       }
+      // Upstream 1.2.2: a find made from the grant's own step earns the
+      // follow-up notice on the next request, never a wider scope.
+      this.markRetryStep(entries, exec);
       return { matches };
     }
     if (!["fold", "replace"].includes(args.action ?? "") || !this.settings.stageFold)
       throw Error("Unsupported action");
-    if (this.busy || this.pendingFold) throw Error("Session busy");
-    // Fold must be called alone: the calling assistant entry is the
-    // projection tail and carries this call as its only tool call
-    // (upstream's soloCall, minus the PTC nesting branch — PORTING #66).
-    const tail = entries[entries.length - 1];
-    if (
-      !tail || tail.role !== "assistant" || tail.toolCalls.length !== 1 || tail.toolCalls[0] !== exec.toolCallId
-    )
-      throw Error("Fold must be called alone");
+    if (this.foldPaused()) {
+      this.recordFoldRejection("fold-paused", true);
+      throw Error(pausedFoldError);
+    }
     // The grant was issued for the surface without the calling
     // assistant entry; that entry (and only it) may have been appended
     // since. The spans map in commitFold re-verifies every folded
     // group against the grant, as upstream's verify() does.
-    const currentIds = entries.map((e) => e.id);
-    const comparableIds =
-      tail.role === "assistant" && tail.toolCalls.includes(exec.toolCallId)
-        ? currentIds.slice(0, -1)
-        : currentIds;
-    if (
-      !this.grant ||
-      comparableIds.join(",") !== this.grant.entryIds.join(",") ||
-      this.grant.userStart !== ([...groups].reverse().find((g) => g.kind === "user")?.start ?? -1)
-    )
-      throw Error("No current fold notice");
-    this.busy = true;
+    const tail = entries[entries.length - 1];
     try {
-      return this.commitFold(groups, entries, args.changes);
-    } finally {
-      this.busy = false;
+      if (this.busy || this.pendingFold) throw Error("Session busy");
+      // Fold must be called alone: the calling assistant entry is the
+      // projection tail and carries this call as its only tool call
+      // (upstream's soloCall, minus the PTC nesting branch — PORTING #66).
+      if (
+        !tail || tail.role !== "assistant" || tail.toolCalls.length !== 1 || tail.toolCalls[0] !== exec.toolCallId
+      )
+        throw Error("Fold must be called alone");
+      const currentIds = entries.map((e) => e.id);
+      const comparableIds =
+        tail.role === "assistant" && tail.toolCalls.includes(exec.toolCallId)
+          ? currentIds.slice(0, -1)
+          : currentIds;
+      if (
+        !this.grant ||
+        comparableIds.join(",") !== this.grant.entryIds.join(",") ||
+        this.grant.userStart !== ([...groups].reverse().find((g) => g.kind === "user")?.start ?? -1)
+      )
+        throw Error("No current fold notice");
+      this.busy = true;
+      try {
+        const result = this.commitFold(groups, entries, args.changes);
+        this.resetFoldRejections();
+        return result;
+      } finally {
+        this.busy = false;
+      }
+    } catch (error) {
+      // A bundled call owns its own grant and never earns a retry; a
+      // find followed by a rejected commit has consumed the grant's one
+      // replay opportunity, so a second rejection pauses the turn.
+      if ((error as Error)?.message === "Fold must be called alone" && tail && this.grant) {
+        // A bundled call owns its own grant without earning a retry.
+        const bundled =
+          tail.role === "assistant" && tail.toolCalls.length > 1 && tail.toolCalls.includes(exec.toolCallId);
+        if (bundled) this.invalidateGrant();
+      }
+      this.recordFoldRejection((error as Error)?.message);
+      throw error;
     }
+  }
+
+  // Upstream find marks the active step so the next request reissues the
+  // same grant once. Pi's find runs in the projection tail; the grant's
+  // retry is armed with that step, and notice() only honours it when the
+  // request that follows is exactly the same surface plus that one step
+  // (see isReplay below).
+  private markRetryStep(entries: SpanEntry[], exec: { toolCallId: string }): void {
+    const grant = this.grant;
+    if (!grant?.retry || this.foldPaused()) return;
+    // A rejected step may already have armed it; never re-arm or move it.
+    if (grant.retry.retryStep != null) return;
+    const tail = entries[entries.length - 1];
+    const granted = grant.entryIds;
+    if (!tail || entries.length !== granted.length + 1) return;
+    if (!granted.every((id, i) => entries[i].id === id)) return;
+    if (grant.userStart !== ([...entries].reverse().find((e) => e.role === "user")?.seq ?? -1)) return;
+    // The armed step is the single assistant entry appended after the
+    // granted surface whose only call is this find (find must be solo,
+    // like a fold).
+    const sole =
+      tail.role === "assistant" &&
+      tail.toolCalls.length === 1 &&
+      tail.toolCalls[0] === exec.toolCallId;
+    if (sole) grant.retry.retryStep = granted.length;
   }
 
   private commitFold(
@@ -913,18 +1324,46 @@ export class PenroController {
     changes: { start_id: string; end_id?: string; text: string }[] | undefined,
   ): { folded: string[] } {
     const grant = this.grant as PenroGrant;
-    if (!Array.isArray(changes) || !changes.length || changes.length > 8) throw Error("Expected 1–8 changes");
+    // Validation rejections arm the bounded replay: the next request
+    // gets one follow-up notice over the same spans (never a wider or
+    // different scope), and nothing after commit failure or a consumed
+    // replay can earn another. The arm points at the entry right after
+    // the rejected surface: the host appends the rejected step's tool
+    // result there, and the next request's group begins at that index.
+    const armRetry = (): void => {
+      if (grant.retry && grant.retry.retryStep == null) grant.retry.retryStep = entries.length;
+    };
+    if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES) {
+      armRetry();
+      throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
+    }
     const used = new Set<string>();
-    const plans: FoldPlan[] = changes.map(({ start_id, end_id, text }) => {
+    const plans = changes.map((change, index) => {
+      if (!change || typeof change !== "object") {
+        armRetry();
+        throw Error("Invalid fold change");
+      }
+      const { start_id, end_id, text } = change;
       const targetEndId = end_id ?? start_id;
       const i = groups.findIndex((g) => g.id === start_id);
       const j = groups.findIndex((g) => g.id === targetEndId);
-      if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000)
+      if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000) {
+        armRetry();
         throw Error("Invalid fold range or summary");
+      }
       const span = groups.slice(i, j + 1);
+      if (span.some((g) => !grant.spans.has(g.id)) && grant.spans.has(start_id) && grant.spans.has(targetEndId)) {
+        const missing = span.find((g) => !grant.spans.has(g.id))!;
+        armRetry();
+        throw Error(
+          `Protected or stale range: ${start_id}..${targetEndId} crosses unlisted ${missing.kind} group ${missing.id}; submit separate changes for separate listed entries`,
+        );
+      }
       for (const g of span) {
-        if (used.has(g.id) || !g.complete || grant.spans.get(g.id) !== g.entryIds.join(","))
+        if (used.has(g.id) || !g.complete || grant.spans.get(g.id) !== g.entryIds.join(",")) {
+          armRetry();
           throw Error("Protected or stale range");
+        }
         used.add(g.id);
       }
       const firstEntry = span[0].start;
@@ -933,10 +1372,22 @@ export class PenroController {
       // end before it, and no protected todo update may be covered
       // (upstream's commit-side verify()).
       const tailGroup = groups[groups.length - 1];
-      if (!tailGroup || lastEntry >= tailGroup.start)
+      if (!tailGroup || lastEntry >= tailGroup.start) {
+        armRetry();
         throw Error("Unbalanced or non-contiguous range");
-      if (protectedTodoIndex(visibleTodoUpdates(entries), firstEntry, lastEntry) >= 0)
+      }
+      const updates = visibleTodoUpdates(entries);
+      // 1.2.3: several changes are validated against their union. Each
+      // alone may leave a completed list visible while the union would
+      // expose an earlier still-open list (or remove the newest open one).
+      if (changes!.length > 1 && index === changes!.length - 1 && revivesTodo(updates, entries, used, groups)) {
+        armRetry();
+        throw Error("Combined fold would remove or revive an open todo list");
+      }
+      if (protectedTodoIndex(updates, firstEntry, lastEntry) >= 0) {
+        armRetry();
         throw Error("Unbalanced or non-contiguous range");
+      }
       const foldId = cryptoRandomUUID();
       const target = "fold:" + foldId;
       const dir = directory(span, target, this.estimate, this.vault, this.foldCards);
@@ -950,9 +1401,11 @@ export class PenroController {
         !Number.isSafeInteger(summaryTokens) ||
         !Number.isSafeInteger(removedTokens) ||
         summaryTokens <= 0 ||
-        removedTokens - summaryTokens < Math.max(256, Math.ceil(removedTokens * 0.01))
-      )
+        removedTokens - summaryTokens < minimumSaving(removedTokens)
+      ) {
+        armRetry();
         throw Error("Insufficient net saving");
+      }
       const observation: FoldPlan["observation"] = {
         kind: removedSummaryTokens ? "fold" : "append",
         removedTokens,
@@ -976,11 +1429,20 @@ export class PenroController {
         dir,
       } as FoldPlan & { dir: ReturnType<typeof directory> };
     });
-    if (!validateDeletionBoundary(grant.decision, [...used]))
+    if (!validateDeletionBoundary(grant.decision, [...used])) {
+      armRetry();
       throw Error("Protected or non-contiguous fold boundary");
-    for (const plan of plans as (FoldPlan & { dir: ReturnType<typeof directory> })[]) {
-      this.vault.archive(plan.target, plan.dir.transcript, { catalog: plan.dir.catalog });
     }
+    // One batch for the whole fold: preflight rejects before any write,
+    // and a persistence failure rolls the sidecar back and throws, so the
+    // surface is never replaced over an archive that was not saved.
+    this.vault.archiveBatch(
+      (plans as (FoldPlan & { dir: ReturnType<typeof directory> })[]).map((plan) => ({
+        target: plan.target,
+        text: plan.dir.transcript,
+        extra: { catalog: plan.dir.catalog },
+      })),
+    );
     // Pi cannot replace surface entries from inside a tool call; the
     // plans land as context_edit drafts at the enclosing turn_end
     // boundary (live-compact.ts), which also records the fold in the
