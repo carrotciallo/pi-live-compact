@@ -184,6 +184,10 @@ pi -e /path/to/pi-live-compact/extensions/live-compact.ts
 | `SPINE_INGRESS_OFFLOAD` | 未设（开） | 设为 `0` 时关掉大工具结果的入站归档（1.2.0） |
 | `SPINE_INGRESS_MIN_TOKENS` | `0` | 入站归档的附加下限（token）；0 表示完全由 Penro 策略动态计算（1.2.0） |
 | `SPINE_STAGE_FOLD` | 未设（开） | 设为 `0` 时关掉阶段折叠（notice 与 fold 动作）（1.2.0） |
+| `SPINE_PENRO_PRESET` | `latest` | 策略预设：`latest`（别名 `vnext`）、`paper-v1`（固定 λ=1）、`experimental`（归档反馈衰减）。切换时重建策略，实验预设不代表支持 `correction` / `override`。 |
+| `SPINE_ENGINE_MODE` | 未设 | `SPINE_ENGINE` 的备用名称，后者优先。 |
+| `SPINE_TURN_END_MIN_GAIN` | `0` | 余量充足时，推迟净收益低于此 token 值且重写成本更高的轮末批次。 |
+| `SPINE_APPEND_ONLY_GUARD` | `auto` | `on` 强制暂停小切和折叠，`off` 关闭保护；`auto` 根据路由和推理块判断。 |
 | `SPINE_FOLD_CONSERVATISM` | `auto` | 折叠保守度：`auto` / `light` / `standard` 或正数倍率（1.2.0） |
 
 `SPINE_CHUNK_MIN` / `SPINE_CHUNK_MAX` 上游已于 1.0.9 正式采纳为环境变量，
